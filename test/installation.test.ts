@@ -280,6 +280,51 @@ void test('suspension, deletion, and failed installation enumeration preserve co
     assert.equal(store.canAccess(3, 1), false);
 });
 
+void test('discovery preserves a cleared merge SHA when GitHub still lists the stale commit', async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'sahaayaka-stale-merge-'));
+    const store = new Store(join(directory, 'state.sqlite'));
+    // Fake GitHub's listing while using real discovery and persisted state.
+    const app = {
+        auth: () =>
+            Promise.resolve({
+                rest: {
+                    apps: {
+                        listInstallations: () => Promise.resolve({ data: [{ id: 3 }] }),
+                        listReposAccessibleToInstallation: () =>
+                            Promise.resolve({ data: { total_count: 1, repositories: [repository(1, 'allowed')] } }),
+                    },
+                    pulls: {
+                        list: () => Promise.resolve({ data: [{ ...pull(10), merge_commit_sha: 'stale-merge' }] }),
+                    },
+                },
+                paginate: async (method: () => Promise<{ data: unknown }>) => (await method()).data,
+            }),
+        log: { error: () => undefined },
+    } as unknown as Probot;
+    const discovery = new Discovery(
+        app,
+        store,
+        () => true,
+        () => undefined,
+    );
+    t.after(async () => {
+        await discovery.stop();
+        store.close();
+        rmSync(directory, { recursive: true, force: true });
+    });
+
+    await discovery.drain();
+    const discovered = store.get('1:10');
+    assert.ok(discovered);
+    assert.equal(discovered.mergeSha, 'stale-merge');
+
+    // Reconciliation has verified that the merge commit uses the old base.
+    store.put({ ...discovered, baseSha: 'current-base', mergeSha: null });
+    discovery.request();
+    await discovery.drain();
+    assert.equal(store.get('1:10')?.mergeSha, null);
+});
+
 void test('a delayed scan cannot apply after a newer lifecycle request', async (t) => {
     const directory = mkdtempSync(join(tmpdir(), 'sahaayaka-stale-scan-'));
     const store = new Store(join(directory, 'state.sqlite'));

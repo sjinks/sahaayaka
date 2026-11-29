@@ -137,7 +137,8 @@ function discoveredTarget(
         pullNumber: pull.number,
         headSha: old?.headSha ?? pull.head.sha,
         baseSha: old?.baseSha ?? pull.base.sha,
-        mergeSha: old?.mergeSha ?? pull.merge_commit_sha,
+        // A tracked null means reconciliation found no valid test merge commit.
+        mergeSha: old === undefined ? pull.merge_commit_sha : old.mergeSha,
         draft: old?.draft ?? pull.draft ?? false,
         startedAt: reset ? now : (old?.startedAt ?? now),
         activityAt: reset ? now : (old?.activityAt ?? now),
