@@ -67,6 +67,28 @@ function workflow(id: number, number: number, conclusion: string, attempt = 1): 
     };
 }
 
+void test('policy cache shares owner defaults and caches missing repository policy by revision', async () => {
+    const requests: Call[] = [];
+    const github = new GitHub(
+        client((call) => {
+            requests.push(call);
+            if (call.path.includes('/.github/contents/')) {
+                return { content: Buffer.from('{"settleSeconds":45}').toString('base64'), encoding: 'base64' };
+            }
+            return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
+        }),
+        42,
+    );
+
+    assert.equal((await github.policy(target)).settleSeconds, 45);
+    assert.equal((await github.policy(target)).settleSeconds, 45);
+    assert.equal(requests.length, 2);
+
+    await github.policy({ ...target, baseSha: 'new-base' });
+    await github.policy({ ...target, repo: 'other' });
+    assert.equal(requests.length, 4);
+});
+
 void test('newer workflow failure wins over a slower older success, independent of response ordering', async () => {
     const requests: Call[] = [];
     const github = new GitHub(
@@ -309,27 +331,28 @@ void test('repository policy is loaded from the trusted base commit when owner d
 
 void test('owner defaults apply per key and repository arrays replace inherited arrays', async () => {
     let repositoryPolicy = '{"allowEmpty":false,"allowedConclusions":["success","neutral"],"requiredChecks":[]}';
-    const github = new GitHub(
-        client((call) => {
-            const suffix = '/contents/.github/sahaayaka.json';
-            if (decodeURIComponent(call.path) === `/repos/owner/.github${suffix}`) {
-                assert.equal(call.query.has('ref'), false);
+    const createGitHub = (): GitHub =>
+        new GitHub(
+            client((call) => {
+                const suffix = '/contents/.github/sahaayaka.json';
+                if (decodeURIComponent(call.path) === `/repos/owner/.github${suffix}`) {
+                    assert.equal(call.query.has('ref'), false);
 
-                return policyFile(
-                    '{"approve":true,"commentOnApproval":false,"settleSeconds":20,"timeoutSeconds":600,"allowEmpty":true,' +
-                        '"allowedConclusions":["success"],"requiredChecks":[{"name":"owner CI"}]}',
-                );
-            }
+                    return policyFile(
+                        '{"approve":true,"commentOnApproval":false,"settleSeconds":20,"timeoutSeconds":600,"allowEmpty":true,' +
+                            '"allowedConclusions":["success"],"requiredChecks":[{"name":"owner CI"}]}',
+                    );
+                }
 
-            assert.equal(decodeURIComponent(call.path), `/repos/owner/repo${suffix}`);
-            assert.equal(call.query.get('ref'), 'base');
+                assert.equal(decodeURIComponent(call.path), `/repos/owner/repo${suffix}`);
+                assert.equal(call.query.get('ref'), 'base');
 
-            return policyFile(repositoryPolicy);
-        }),
-        42,
-    );
+                return policyFile(repositoryPolicy);
+            }),
+            42,
+        );
 
-    assert.deepEqual(await github.policy(target), {
+    assert.deepEqual(await createGitHub().policy(target), {
         approve: true,
         commentOnApproval: false,
         settleSeconds: 20,
@@ -340,25 +363,26 @@ void test('owner defaults apply per key and repository arrays replace inherited 
     });
 
     repositoryPolicy = '{"approve":false}';
-    const policy = await github.policy(target);
+    const policy = await createGitHub().policy(target);
     assert.equal(policy.approve, false);
     assert.deepEqual(policy.requiredChecks, [{ name: 'owner CI' }]);
 });
 
 void test('missing repository policy inherits owner defaults or uses built-in defaults', async () => {
     let ownerPolicy = '{"approve":true,"requiredChecks":[{"name":"CI"}]}';
-    const github = new GitHub(
-        client((call) =>
-            call.path.startsWith('/repos/owner/.github/') && ownerPolicy
-                ? policyFile(ownerPolicy)
-                : new Response(null, { status: 404 }),
-        ),
-        42,
-    );
+    const createGitHub = (): GitHub =>
+        new GitHub(
+            client((call) =>
+                call.path.startsWith('/repos/owner/.github/') && ownerPolicy
+                    ? policyFile(ownerPolicy)
+                    : new Response(null, { status: 404 }),
+            ),
+            42,
+        );
 
-    assert.deepEqual(await github.policy(target), policySchema.parse(JSON.parse(ownerPolicy)));
+    assert.deepEqual(await createGitHub().policy(target), policySchema.parse(JSON.parse(ownerPolicy)));
     ownerPolicy = '';
-    assert.deepEqual(await github.policy(target), policySchema.parse({}));
+    assert.deepEqual(await createGitHub().policy(target), policySchema.parse({}));
 });
 
 void test('an invalid policy layer fails even if the other layer supplies a valid value', async () => {
@@ -642,6 +666,39 @@ void test('a synthetic merge is included only when both parents match the evalua
         42,
     );
     assert.equal((await github.pull(target)).mergeSha, 'merge');
+});
+
+void test('reuses immutable merge parents while rechecking the current base branch', async () => {
+    let base = 'base';
+    let commitRequests = 0;
+    const github = new GitHub(
+        client((call) => {
+            if (call.path.endsWith('/pulls/2')) {
+                return {
+                    head: { sha: 'head' },
+                    base: { sha: 'base', ref: 'main' },
+                    merge_commit_sha: 'merge',
+                    state: 'open',
+                    draft: false,
+                    changed_files: 1,
+                };
+            }
+            if (call.path.endsWith('/branches/main')) {
+                return { commit: { sha: base } };
+            }
+            if (call.path.endsWith('/git/commits/merge')) {
+                commitRequests += 1;
+                return { parents: [{ sha: 'base' }, { sha: 'head' }] };
+            }
+            throw new Error(`Unexpected request: ${call.path}`);
+        }),
+        42,
+    );
+
+    assert.equal((await github.pull(target)).mergeSha, 'merge');
+    base = 'new-base';
+    assert.equal((await github.pull(target)).mergeSha, null);
+    assert.equal(commitRequests, 1);
 });
 
 void test('a closed PR stops tracking without resolving a possibly deleted base branch', async () => {
