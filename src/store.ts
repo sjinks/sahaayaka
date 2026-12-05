@@ -21,6 +21,7 @@ const targetSchema = z.object({
     checkId: z.number().nullable(),
     reviewId: z.number().nullable(),
     signature: z.string().nullable(),
+    signatureCheckId: z.number().nullable().optional(),
     snapshotHash: z.string().nullable(),
     closed: z.boolean(),
     closedChecksFinalized: z.boolean().optional(),

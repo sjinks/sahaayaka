@@ -3,7 +3,7 @@ import { Engine } from './engine.js';
 import { Discovery } from './discovery.js';
 import { GitHub } from './github.js';
 import { Store } from './store.js';
-import { RetryPolicy } from './retry.js';
+import { RetryPolicy, quotaRemaining } from './retry.js';
 import { WorkQueue } from './work-queue.js';
 import type { RuntimeStatus } from './runtime-status.js';
 import type { Target } from './types.js';
@@ -20,11 +20,14 @@ export function register(
     appId: number,
     interval = 30000,
     repositories?: ReadonlySet<string>,
+    timers: Pick<typeof globalThis, 'setTimeout' | 'clearTimeout'> = globalThis,
 ): Runtime {
     const engine = new Engine(store);
     const clients = new Map<number, GitHub>();
     const retry = new RetryPolicy();
     const pending = new WorkQueue();
+    const settlingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    const pollingTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const startedAt = Date.now();
     const reconcileStatus: RuntimeStatus['reconcile'] = {
         succeeded: 0,
@@ -50,47 +53,127 @@ export function register(
         );
     }
 
+    function dueAt(key: string): number {
+        return retry.dueAt(key, store.get(key)?.installationId);
+    }
+
+    function scheduleSettling(key: string, settleAt: number): void {
+        const timer = timers.setTimeout(
+            () => {
+                settlingTimers.delete(key);
+                if (!stopping) {
+                    pending.enqueue(key, false);
+                    // eslint-disable-next-line @typescript-eslint/no-use-before-define
+                    startWork();
+                }
+            },
+            Math.max(0, settleAt - Date.now()),
+        );
+        timer.unref();
+        settlingTimers.set(key, timer);
+    }
+
+    function schedulePolling(key: string): void {
+        const target = store.get(key);
+        if (!target || target.closed || !shouldReconcile(target)) {
+            return;
+        }
+        const delay = target.signature === null || target.signature.includes('"state":"pending"') ? 120_000 : 300_000;
+        const timer = timers.setTimeout(() => {
+            pollingTimers.delete(key);
+            const current = store.get(key);
+            if (!stopping && current && !current.closed && shouldReconcile(current)) {
+                // eslint-disable-next-line @typescript-eslint/no-use-before-define
+                enqueue(key, false);
+            }
+        }, delay);
+        timer.unref();
+        pollingTimers.set(key, timer);
+    }
+
+    async function reconcileEntry(entry: NonNullable<ReturnType<WorkQueue['takeDue']>>): Promise<void> {
+        const { key } = entry;
+        const pollingTimer = pollingTimers.get(key);
+        if (pollingTimer) {
+            timers.clearTimeout(pollingTimer);
+            pollingTimers.delete(key);
+        }
+        const queueWaitMs = Math.max(0, Date.now() - entry.enqueuedAt);
+        const target = store.get(key);
+        if (!target || !shouldReconcile(target)) {
+            retry.success(key);
+            return;
+        }
+        const previousTimer = settlingTimers.get(key);
+        if (previousTimer) {
+            timers.clearTimeout(previousTimer);
+            settlingTimers.delete(key);
+        }
+        const attemptAt = Date.now();
+        try {
+            // All writes go through this one worker, including polling and
+            // webhook-triggered work. No overlapping GitHub status writes.
+            let github = clients.get(target.installationId);
+            if (!github) {
+                github = new GitHub(await app.auth(target.installationId), appId);
+                clients.set(target.installationId, github);
+            }
+            const settleAt = await engine.reconcile(key, github);
+            if (!stopping) {
+                if (settleAt !== undefined) {
+                    scheduleSettling(key, settleAt);
+                }
+                schedulePolling(key);
+            }
+            retry.success(key);
+            reconcileStatus.succeeded += 1;
+            reconcileStatus.lastSuccessAt = Date.now();
+            app.log.debug(
+                {
+                    key,
+                    installationId: target.installationId,
+                    queueWaitMs,
+                    reason: entry.webhook ? 'webhook' : 'background',
+                    settleAt,
+                    durationMs: Date.now() - attemptAt,
+                },
+                'CI reconciliation completed',
+            );
+        } catch (error) {
+            const retryAt = retry.failure(key, error, target.installationId);
+            pending.enqueue(key, false);
+            reconcileStatus.failed += 1;
+            reconcileStatus.lastFailureAt = Date.now();
+            app.log.error(
+                {
+                    message: error instanceof Error ? error.message : 'Unknown reconciliation error',
+                    key,
+                    installationId: target.installationId,
+                    queueWaitMs,
+                    reason: entry.webhook ? 'webhook' : 'background',
+                    retryAt,
+                    installationCooldownUntil: retry.cooldownFor(target.installationId),
+                    quotaRemaining: quotaRemaining(error),
+                    durationMs: Date.now() - attemptAt,
+                },
+                'CI reconciliation failed',
+            );
+        } finally {
+            reconcileStatus.lastDurationMs = Date.now() - attemptAt;
+        }
+    }
+
     async function work(): Promise<void> {
         for (;;) {
             if (stopping) {
                 return;
             }
-            const key = pending.takeDue((item) => retry.dueAt(item));
-            if (key === null) {
+            const entry = pending.takeDue(dueAt);
+            if (entry === null) {
                 return;
             }
-            const target = store.get(key);
-            if (!target || !shouldReconcile(target)) {
-                retry.success(key);
-                continue;
-            }
-            const attemptAt = Date.now();
-            try {
-                // All writes go through this one worker, including polling and
-                // webhook-triggered work. No overlapping GitHub status writes.
-                let github = clients.get(target.installationId);
-                if (!github) {
-                    // eslint-disable-next-line no-await-in-loop
-                    github = new GitHub(await app.auth(target.installationId), appId);
-                    clients.set(target.installationId, github);
-                }
-                // eslint-disable-next-line no-await-in-loop
-                await engine.reconcile(key, github);
-                retry.success(key);
-                reconcileStatus.succeeded += 1;
-                reconcileStatus.lastSuccessAt = Date.now();
-            } catch (error) {
-                retry.failure(key, error);
-                pending.enqueue(key, false);
-                reconcileStatus.failed += 1;
-                reconcileStatus.lastFailureAt = Date.now();
-                app.log.error(
-                    { message: error instanceof Error ? error.message : 'Unknown reconciliation error', key },
-                    'CI reconciliation failed',
-                );
-            } finally {
-                reconcileStatus.lastDurationMs = Date.now() - attemptAt;
-            }
+            // eslint-disable-next-line no-await-in-loop
+            await reconcileEntry(entry);
         }
     }
 
@@ -98,19 +181,19 @@ export function register(
         if (stopping || !ready || running) {
             return;
         }
-        const nextDueAt = pending.nextDueAt((key) => retry.dueAt(key));
+        const nextDueAt = pending.nextDueAt(dueAt);
         if (nextDueAt === null) {
             if (retryTimer) {
-                clearTimeout(retryTimer);
+                timers.clearTimeout(retryTimer);
                 retryTimer = undefined;
             }
             return;
         }
         if (nextDueAt > Date.now()) {
             if (retryTimer) {
-                clearTimeout(retryTimer);
+                timers.clearTimeout(retryTimer);
             }
-            retryTimer = setTimeout(
+            retryTimer = timers.setTimeout(
                 () => {
                     retryTimer = undefined;
                     startWork();
@@ -121,7 +204,7 @@ export function register(
             return;
         }
         if (retryTimer) {
-            clearTimeout(retryTimer);
+            timers.clearTimeout(retryTimer);
             retryTimer = undefined;
         }
         running = Promise.resolve()
@@ -146,7 +229,13 @@ export function register(
     // Poll persisted targets without turning deferred retries into new attempts.
     function reconcileAll(): void {
         for (const target of store.all()) {
-            if (shouldReconcile(target) && retry.dueAt(target.key) <= Date.now()) {
+            if (
+                !target.closed &&
+                shouldReconcile(target) &&
+                !pollingTimers.has(target.key) &&
+                !settlingTimers.has(target.key) &&
+                retry.dueAt(target.key, target.installationId) <= Date.now()
+            ) {
                 enqueue(target.key, false);
             }
         }
@@ -269,7 +358,7 @@ export function register(
                 }
                 sha = payload.check_run.head_sha;
             } else if ('check_suite' in payload) {
-                if (payload.check_suite.app.id === appId) {
+                if (payload.check_suite.app.id === appId && payload.action !== 'rerequested') {
                     return;
                 }
                 sha = payload.check_suite.head_sha;
@@ -285,7 +374,13 @@ export function register(
                         target.repositoryId === payload.repository.id &&
                         (target.headSha === sha || target.mergeSha === sha)
                     ) {
-                        enqueue(target.key, true);
+                        if ('action' in payload && payload.action === 'rerequested') {
+                            enqueue(target.key, true);
+                        } else {
+                            engine.invalidateSnapshot(target.key);
+                            pending.enqueue(target.key, true);
+                            startWork();
+                        }
                     }
                 }
             });
@@ -305,7 +400,7 @@ export function register(
                 initialDiscoveryComplete: ready,
                 discovery: discovery.status(),
                 queue: {
-                    ...pending.stats((key) => retry.dueAt(key)),
+                    ...pending.stats(dueAt),
                     running: running !== undefined,
                 },
                 reconcile: { ...reconcileStatus },
@@ -328,8 +423,16 @@ export function register(
         async stop(): Promise<void> {
             stopping = true;
             clearInterval(timer);
+            for (const settlingTimer of settlingTimers.values()) {
+                timers.clearTimeout(settlingTimer);
+            }
+            settlingTimers.clear();
+            for (const pollingTimer of pollingTimers.values()) {
+                timers.clearTimeout(pollingTimer);
+            }
+            pollingTimers.clear();
             if (retryTimer) {
-                clearTimeout(retryTimer);
+                timers.clearTimeout(retryTimer);
             }
             await discovery.stop();
             await initial;

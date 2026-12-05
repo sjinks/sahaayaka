@@ -64,14 +64,30 @@ function rateLimitUntil(error: unknown, now: number): number | null {
     if (apiError.status === 403 && remaining !== '0' && retryAfter === undefined && !secondary) {
         return null;
     }
+    const retryDelay = retryAfterDelay(retryAfter, now);
+    const resetDelay = remaining === '0' && Number.isFinite(reset) && reset > 0 ? reset * 1_000 - now : null;
     const delay =
-        retryAfterDelay(retryAfter, now) ??
-        (remaining === '0' && Number.isFinite(reset) && reset > 0 ? reset * 1_000 - now : RATE_LIMIT_FALLBACK_MS);
+        retryDelay === null && resetDelay === null
+            ? RATE_LIMIT_FALLBACK_MS
+            : Math.max(retryDelay ?? 0, resetDelay ?? 0);
     return now + Math.max(BASE_DELAY_MS, Math.min(Number.MAX_SAFE_INTEGER - now, delay));
 }
 
 export function isRateLimitError(error: unknown): boolean {
     return rateLimitUntil(error, Date.now()) !== null;
+}
+
+export function quotaRemaining(error: unknown): number | null {
+    if (typeof error !== 'object' || error === null) {
+        return null;
+    }
+    const apiError = error as ApiError;
+    const value = header(apiError.response?.headers ?? apiError.headers, 'x-ratelimit-remaining');
+    if (value === undefined || !/^\d+$/u.test(value)) {
+        return null;
+    }
+    const remaining = Number(value);
+    return Number.isSafeInteger(remaining) ? remaining : null;
 }
 
 interface RetryState {
@@ -82,18 +98,24 @@ interface RetryState {
 export class RetryPolicy {
     private readonly states = new Map<string, RetryState>();
     private cooldownUntil = 0;
+    private readonly installationCooldowns = new Map<number, number>();
 
     public constructor(private readonly now: () => number = Date.now) {}
 
-    public failure(key: string, error: unknown): number {
+    public failure(key: string, error: unknown, installationId?: number): number {
         const current = this.states.get(key);
         const failures = (current?.failures ?? 0) + 1;
         const delay = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(failures - 1, 20));
         const limitedUntil = rateLimitUntil(error, this.now());
         if (limitedUntil !== null) {
-            this.cooldownUntil = Math.max(this.cooldownUntil, limitedUntil);
+            if (installationId === undefined) {
+                this.cooldownUntil = Math.max(this.cooldownUntil, limitedUntil);
+            } else {
+                const currentCooldown = this.installationCooldowns.get(installationId) ?? 0;
+                this.installationCooldowns.set(installationId, Math.max(currentCooldown, limitedUntil));
+            }
         }
-        const retryAt = Math.max(this.now() + delay, this.cooldownUntil);
+        const retryAt = Math.max(this.now() + delay, this.dueAt(key, installationId));
         this.states.set(key, { failures, retryAt });
         return retryAt;
     }
@@ -110,8 +132,15 @@ export class RetryPolicy {
         return this.states.get(key)?.failures ?? 0;
     }
 
-    public dueAt(key: string): number {
-        return Math.max(this.states.get(key)?.retryAt ?? 0, this.cooldownUntil);
+    public dueAt(key: string, installationId?: number): number {
+        const installationCooldown =
+            installationId === undefined ? 0 : (this.installationCooldowns.get(installationId) ?? 0);
+        return Math.max(this.states.get(key)?.retryAt ?? 0, this.cooldownUntil, installationCooldown);
+    }
+
+    public cooldownFor(installationId: number): number | null {
+        const deadline = this.installationCooldowns.get(installationId) ?? 0;
+        return deadline > this.now() ? deadline : null;
     }
 
     public get backoffUntil(): number | null {

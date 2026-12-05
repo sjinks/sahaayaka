@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Probot } from 'probot';
-import { RetryPolicy, SahaayakaOctokit, isRateLimitError } from '../src/retry.js';
+import { RetryPolicy, SahaayakaOctokit, isRateLimitError, quotaRemaining } from '../src/retry.js';
 
 for (const { name, status, message, headers } of [
     {
@@ -84,6 +84,46 @@ void test('primary 403, secondary 403, and 429 set a shared cooldown', () => {
     now = 61_000;
     assert.equal(retry.backoffUntil, null);
     assert.equal(retry.dueAt('new webhook'), 61_000);
+});
+
+void test('rate limits honor the later of retry-after and quota reset', () => {
+    const retry = new RetryPolicy(() => 1_000);
+    const error = Object.assign(new Error('API rate limit exceeded'), {
+        status: 403,
+        response: {
+            headers: { 'retry-after': '2', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '11' },
+        },
+    });
+
+    assert.equal(retry.failure('a', error), 11_000);
+    assert.equal(retry.dueAt('b'), 11_000);
+});
+
+void test('installation cooldown blocks only its own targets and leaves discovery independent', () => {
+    let now = 1_000;
+    const retry = new RetryPolicy(() => now);
+    const limited = Object.assign(new Error('secondary rate limit'), {
+        status: 403,
+        response: { headers: { 'retry-after': '30' } },
+    });
+
+    assert.equal(retry.failure('a', limited, 1), 31_000);
+    assert.equal(retry.dueAt('another target', 1), 31_000);
+    assert.equal(retry.dueAt('other installation', 2), 0);
+    assert.equal(retry.dueAt('discovery'), 0);
+    assert.equal(retry.backoffUntil, null);
+    assert.equal(retry.cooldownFor(1), 31_000);
+    assert.equal(retry.cooldownFor(2), null);
+    now = 31_000;
+    assert.equal(retry.cooldownFor(1), null);
+});
+
+void test('quota diagnostics accept only valid remaining counts', () => {
+    assert.equal(quotaRemaining({ response: { headers: { 'X-RateLimit-Remaining': '0' } } }), 0);
+    assert.equal(quotaRemaining({ headers: new Headers({ 'x-ratelimit-remaining': '42' }) }), 42);
+    assert.equal(quotaRemaining({ response: { headers: { 'x-ratelimit-remaining': '-1' } } }), null);
+    assert.equal(quotaRemaining({ response: { headers: { 'x-ratelimit-remaining': '' } } }), null);
+    assert.equal(quotaRemaining(new Error('missing headers')), null);
 });
 
 void test('ordinary 403 does not block unrelated work', () => {

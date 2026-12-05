@@ -17,10 +17,7 @@ void test('webhooks precede background work and promote a queued key once', () =
     const queue = new WorkQueue(() => 10);
     queue.enqueue('background', false);
     queue.enqueue('urgent', true);
-    assert.equal(
-        queue.takeDue(() => 0),
-        'urgent',
-    );
+    assert.equal(queue.takeDue(() => 0)?.key, 'urgent');
     queue.enqueue('background', true);
     queue.enqueue('background', true);
     assert.deepEqual(
@@ -32,10 +29,7 @@ void test('webhooks precede background work and promote a queued key once', () =
             deferred: 0,
         },
     );
-    assert.equal(
-        queue.takeDue(() => 0),
-        'background',
-    );
+    assert.equal(queue.takeDue(() => 0)?.key, 'background');
     assert.equal(
         queue.takeDue(() => 0),
         null,
@@ -53,12 +47,12 @@ void test('deferred keys wait while background work eventually gets a turn', () 
     const dueAt = (key: string): number => (key === 'deferred' ? 5_000 : 0);
     assert.equal(queue.stats(dueAt).deferred, 1);
     for (let index = 0; index < 8; index += 1) {
-        assert.equal(queue.takeDue(dueAt), `webhook-${index}`);
+        assert.equal(queue.takeDue(dueAt)?.key, `webhook-${index}`);
     }
-    assert.equal(queue.takeDue(dueAt), 'background');
+    assert.equal(queue.takeDue(dueAt)?.key, 'background');
     now = 5_000;
-    assert.equal(queue.takeDue(dueAt), 'deferred');
-    assert.equal(queue.takeDue(dueAt), 'webhook-8');
+    assert.equal(queue.takeDue(dueAt)?.key, 'deferred');
+    assert.equal(queue.takeDue(dueAt)?.key, 'webhook-8');
 });
 
 void test('failed initial discovery stays unready and retries after the API cooldown', async (t) => {

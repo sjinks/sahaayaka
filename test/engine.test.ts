@@ -125,6 +125,39 @@ function fakeGateway(): {
     };
 }
 
+void test('settling returns the exact deadline and rechecks CI before success', async (t) => {
+    const { store } = fixture(t);
+    let now = 1_000;
+    const engine = new Engine(store, () => now);
+    const { calls, gateway, setSnapshot } = fakeGateway();
+
+    assert.equal(await engine.reconcile('1:2', gateway), 11_000);
+    assert.equal(store.get('1:2')?.signature?.includes('"state":"pending"'), true);
+
+    now = 11_000;
+    setSnapshot({
+        checks: [{ key: 'head:build', name: 'build', appId: 1, status: 'in_progress', conclusion: null, url: '' }],
+        files: ['src/index.ts'],
+    });
+    assert.equal(await engine.reconcile('1:2', gateway), undefined);
+    assert.equal(calls.includes('publish:success'), false);
+});
+
+void test('unchanged CI notifications preserve settling and do not republish', async (t) => {
+    const { store } = fixture(t);
+    let now = 1_000;
+    const engine = new Engine(store, () => now);
+    const { calls, gateway } = fakeGateway();
+
+    assert.equal(await engine.reconcile('1:2', gateway), 11_000);
+    const published = calls.filter((call) => call.startsWith('publish:')).length;
+    now = 5_000;
+    engine.invalidateSnapshot('1:2');
+    assert.equal(await engine.reconcile('1:2', gateway), 11_000);
+    assert.equal(store.get('1:2')?.activityAt, 1_000);
+    assert.equal(calls.filter((call) => call.startsWith('publish:')).length, published);
+});
+
 void test('closed targets retry check cancellation and finalize only after it succeeds', async (t) => {
     const { store } = fixture(t);
     const engine = new Engine(store);
@@ -430,6 +463,27 @@ void test('an evaluation error revokes an existing approval while publishing fai
     assert.ok(fake.calls.includes('publish:failure'));
     assert.ok(fake.calls.filter((call) => call === 'dismiss').length > dismisses);
     assert.equal(store.get('1:2')?.reviewId, null);
+});
+
+void test('a failed evaluation can publish success again after recovery', async (t) => {
+    const { store } = fixture(t);
+    let now = 20_000;
+    const engine = new Engine(store, () => now);
+    const fake = fakeGateway();
+    await engine.reconcile('1:2', fake.gateway);
+    now += 11_000;
+    await engine.reconcile('1:2', fake.gateway);
+
+    const failing = {
+        ...fake.gateway,
+        policy: (): Promise<Policy> => Promise.reject(new Error('Policy API unavailable')),
+    };
+    await assert.rejects(engine.reconcile('1:2', failing), /Policy API unavailable/u);
+    const callsAfterFailure = fake.calls.length;
+
+    await engine.reconcile('1:2', fake.gateway);
+    assert.ok(fake.calls.slice(callsAfterFailure).includes('publish:success'));
+    assert.ok(store.get('1:2')?.signature?.includes('"state":"success"'));
 });
 
 void test('an evaluation error checks for an unrecorded remote approval', async (t) => {

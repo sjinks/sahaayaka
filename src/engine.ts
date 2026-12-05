@@ -31,6 +31,13 @@ export class Engine {
         }
     }
 
+    public invalidateSnapshot(key: string): void {
+        const target = this.store.get(key);
+        if (target && !target.closed) {
+            this.store.put({ ...target, generation: target.generation + 1 });
+        }
+    }
+
     private current(target: Target): boolean {
         const current = this.store.get(target.key);
         return (
@@ -40,7 +47,7 @@ export class Engine {
         );
     }
 
-    public async reconcile(key: string, github: Gateway): Promise<void> {
+    public async reconcile(key: string, github: Gateway): Promise<number | undefined> {
         let target = this.store.get(key);
         if (
             !target ||
@@ -91,6 +98,22 @@ export class Engine {
                 approve: policy.approve && !freshPull.draft,
                 commentOnApproval: policy.commentOnApproval,
             });
+            if (
+                this.current(target) &&
+                outcome.state === 'pending' &&
+                evaluate(
+                    snapshot,
+                    policy,
+                    target.startedAt,
+                    target.activityAt,
+                    target.activityAt + policy.settleSeconds * 1000,
+                ).state === 'success'
+            ) {
+                // eslint-disable-next-line consistent-return
+                return target.activityAt + policy.settleSeconds * 1000;
+            }
+            // eslint-disable-next-line consistent-return
+            return undefined;
         } catch (error) {
             if (!isRateLimitError(error)) {
                 await this.fail(target, github);
@@ -125,9 +148,11 @@ export class Engine {
             return;
         }
         target.checkId = checkId;
+        target.signature = null;
+        this.store.put(target);
         await github.dismiss(target);
         if (this.current(target)) {
-            this.store.put({ ...target, reviewId: null, signature: null });
+            this.store.put({ ...target, reviewId: null });
         }
     }
 
@@ -172,6 +197,7 @@ export class Engine {
             }
             target.reviewId = null;
             target.signature = JSON.stringify({ state: 'pending', summary: 'Reconciling current CI results.' });
+            target.signatureCheckId = target.checkId;
             this.store.put(target);
         }
         return target;
@@ -192,13 +218,14 @@ export class Engine {
             this.store.put(target);
         }
         const signature = JSON.stringify(outcome);
-        if (signature !== target.signature) {
+        if (signature !== target.signature || target.signatureCheckId !== target.checkId) {
             const checkId = await github.publish(target, outcome.state, outcome.summary);
             if (!this.current(target)) {
                 return;
             }
             target.checkId = checkId;
             target.signature = signature;
+            target.signatureCheckId = checkId;
             this.store.put(target);
         }
         if (outcome.state === 'success' && approval.approve && target.reviewId === null) {
