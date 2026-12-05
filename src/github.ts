@@ -1,3 +1,4 @@
+import { GitHubCache } from './github-cache.js';
 import { type Policy, type PolicyOverrides, policyOverridesSchema, policySchema } from './policy.js';
 import type { Check, Octokit, Outcome, Repository, Snapshot, Target } from './types.js';
 
@@ -55,6 +56,7 @@ function selectRuns(runs: WorkflowRun[]): Map<string, WorkflowRun> {
 
 export class GitHub implements Gateway {
     private login: string | undefined;
+    private readonly cache = new GitHubCache();
 
     public constructor(
         private readonly octokit: Octokit,
@@ -79,15 +81,8 @@ export class GitHub implements Gateway {
         const { data: base } = await this.octokit.rest.repos.getBranch({ ...this.repo(target), branch: data.base.ref });
         let mergeSha = data.merge_commit_sha;
         if (mergeSha !== null) {
-            const { data: merge } = await this.octokit.rest.git.getCommit({
-                ...this.repo(target),
-                commit_sha: mergeSha,
-            });
-            if (
-                merge.parents.length !== 2 ||
-                merge.parents[0]?.sha !== base.commit.sha ||
-                merge.parents[1]?.sha !== data.head.sha
-            ) {
+            const parents = await this.getMergeParents(target, mergeSha);
+            if (parents.length !== 2 || parents[0] !== base.commit.sha || parents[1] !== data.head.sha) {
                 mergeSha = null;
             }
         }
@@ -96,6 +91,16 @@ export class GitHub implements Gateway {
             baseSha: base.commit.sha,
             mergeSha,
         };
+    }
+
+    private async getMergeParents(target: Target, sha: string): Promise<string[]> {
+        return this.cache.getMergeParents(this.repo(target), sha, async () => {
+            const { data } = await this.octokit.rest.git.getCommit({
+                ...this.repo(target),
+                commit_sha: sha,
+            });
+            return data.parents.map((parent) => parent.sha);
+        });
     }
 
     public async policy(target: Target): Promise<Policy> {
@@ -108,6 +113,10 @@ export class GitHub implements Gateway {
     }
 
     private async readPolicy(repository: Repository, ref?: string): Promise<PolicyOverrides> {
+        return this.cache.getPolicy(repository, ref, () => this.fetchPolicy(repository, ref));
+    }
+
+    private async fetchPolicy(repository: Repository, ref?: string): Promise<PolicyOverrides> {
         try {
             const { data } = await this.octokit.rest.repos.getContent({
                 ...repository,
