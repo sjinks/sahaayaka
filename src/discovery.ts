@@ -146,6 +146,7 @@ function discoveredTarget(
         checkId: reset ? null : (old?.checkId ?? null),
         reviewId: old?.reviewId ?? null,
         signature: reset ? null : (old?.signature ?? null),
+        signatureCheckId: reset ? null : (old?.signatureCheckId ?? null),
         snapshotHash: reset ? null : (old?.snapshotHash ?? null),
         closed: false,
     };

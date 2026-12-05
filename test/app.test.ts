@@ -35,6 +35,8 @@ void test('webhooks and polling keep the aggregate check current across reopen',
     let nextCheckId = 10;
     const calls: Call[] = [];
     const unexpected: string[] = [];
+    let rateLimitNextPull = false;
+    let pauseNextPull: (() => Promise<void>) | undefined;
     const readDiscovery = (call: Call): unknown => {
         if (call.path === '/app/installations') {
             return [{ id: 3, suspended_at: null }];
@@ -137,6 +139,19 @@ void test('webhooks and polling keep the aggregate check current across reopen',
         const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
         const call = { path: url.pathname, method: init?.method ?? 'GET', body, query: url.searchParams };
         calls.push(call);
+        if (rateLimitNextPull && call.method === 'GET' && call.path.endsWith('/pulls/2')) {
+            rateLimitNextPull = false;
+            const response = new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+                status: 403,
+                headers: {
+                    'content-type': 'application/json',
+                    'x-ratelimit-remaining': '0',
+                    'x-ratelimit-reset': String(Math.floor(Date.now() / 1000) + 10),
+                },
+            });
+            Object.defineProperty(response, 'url', { value: url.href });
+            return Promise.resolve(response);
+        }
         if (
             call.method === 'GET' &&
             decodeURIComponent(call.path) === '/repos/owner/.github/contents/.github/sahaayaka.json'
@@ -153,6 +168,11 @@ void test('webhooks and polling keep the aggregate check current across reopen',
         }
         const response = new Response(JSON.stringify(data), { headers: { 'content-type': 'application/json' } });
         Object.defineProperty(response, 'url', { value: url.href });
+        if (pauseNextPull && call.method === 'GET' && call.path.endsWith('/pulls/2')) {
+            const pause = pauseNextPull;
+            pauseNextPull = undefined;
+            return pause().then(() => response);
+        }
         return Promise.resolve(response);
     };
     const app = new Probot({
@@ -161,8 +181,34 @@ void test('webhooks and polling keep the aggregate check current across reopen',
         logLevel: 'silent',
     });
     await app.ready();
-    const runtime = register(app, store, 42, 10_000, new Set(['owner/repo']));
-    t.after(() => runtime.stop());
+    const scheduled = new Map<NodeJS.Timeout, { callback: () => void; at: number }>();
+    const timers = {
+        setTimeout(callback: () => void, delay = 0): NodeJS.Timeout {
+            const handle = { unref: () => undefined } as unknown as NodeJS.Timeout;
+            scheduled.set(handle, { callback, at: Date.now() + delay });
+            return handle;
+        },
+        clearTimeout(handle: NodeJS.Timeout | undefined): void {
+            if (handle) {
+                scheduled.delete(handle);
+            }
+        },
+    } as Pick<typeof globalThis, 'setTimeout' | 'clearTimeout'>;
+    const runtime = register(app, store, 42, 10_000, new Set(['owner/repo']), timers);
+    const fireDueTimers = (): void => {
+        for (const [handle, timer] of scheduled) {
+            if (timer.at <= Date.now()) {
+                scheduled.delete(handle);
+                timer.callback();
+            }
+        }
+    };
+    let stopped = false;
+    t.after(async () => {
+        if (!stopped) {
+            await runtime.stop();
+        }
+    });
     const repository = { id: 1, name: 'repo', owner: { login: 'owner' } };
     const installation = { id: 3 };
     const pullRequest = {
@@ -216,14 +262,70 @@ void test('webhooks and polling keep the aggregate check current across reopen',
     assert.equal(calls.length, openedCalls);
 
     status = 'success';
-    t.mock.timers.tick(11_000);
+    await receive('workflow_run', 'completed', { workflow_run: { head_sha: 'head' } });
+    assert.equal(published().at(-1), 'in_progress');
+    t.mock.timers.setTime(Date.now() + 9_999);
+    fireDueTimers();
     await runtime.drain();
     assert.equal(published().at(-1), 'in_progress');
-    t.mock.timers.tick(11_000);
+    t.mock.timers.setTime(Date.now() + 1);
+    fireDueTimers();
     await runtime.drain();
     assert.equal(published().at(-1), 'success');
     assert.equal(newestCheck().id, 10);
     assert.equal(newestCheck().status, 'completed');
+    assert.equal(newestCheck().conclusion, 'success');
+
+    const beforeSuccessfulPoll = calls.length;
+    t.mock.timers.setTime(Date.now() + 299_999);
+    fireDueTimers();
+    await runtime.drain();
+    assert.equal(calls.length, beforeSuccessfulPoll);
+    t.mock.timers.setTime(Date.now() + 1);
+    fireDueTimers();
+    await runtime.drain();
+    const successfulPollCalls = calls.slice(beforeSuccessfulPoll);
+    assert.deepEqual(
+        successfulPollCalls.map((call) => decodeURIComponent(call.path)).sort((a, b) => a.localeCompare(b)),
+        [
+            '/repos/owner/.github/contents/.github/sahaayaka.json',
+            '/repos/owner/repo/actions/runs',
+            '/repos/owner/repo/branches/main',
+            '/repos/owner/repo/branches/main',
+            '/repos/owner/repo/commits/head/check-runs',
+            '/repos/owner/repo/commits/head/statuses',
+            '/repos/owner/repo/contents/.github/sahaayaka.json',
+            '/repos/owner/repo/pulls/2',
+            '/repos/owner/repo/pulls/2',
+            '/repos/owner/repo/pulls/2/files',
+            '/repos/owner/repo/pulls/2/reviews',
+        ],
+    );
+    assert.ok(successfulPollCalls.every((call) => call.method === 'GET'));
+
+    const publicationsBeforeRetry = published();
+    rateLimitNextPull = true;
+    await receive('workflow_run', 'completed', { workflow_run: { head_sha: 'head' } });
+    const callsAfterRateLimit = calls.length;
+    const retryDeadline = Date.now() + 10_000;
+    assert.equal(runtime.status().queue.deferred, 1);
+    assert.ok([...scheduled.values()].some((timer) => timer.at === retryDeadline));
+
+    await receive('workflow_run', 'completed', { workflow_run: { head_sha: 'head' } });
+    assert.equal(calls.length, callsAfterRateLimit);
+    assert.equal(runtime.status().queue.deferred, 1);
+    assert.ok([...scheduled.values()].some((timer) => timer.at === retryDeadline));
+
+    t.mock.timers.setTime(Date.now() + 9_999);
+    fireDueTimers();
+    await runtime.drain();
+    assert.equal(calls.length, callsAfterRateLimit);
+    t.mock.timers.setTime(Date.now() + 1);
+    fireDueTimers();
+    await runtime.drain();
+    assert.ok(calls.slice(callsAfterRateLimit).some((call) => call.path.endsWith('/pulls/2')));
+    assert.ok(calls.slice(callsAfterRateLimit).some((call) => call.path.endsWith('/pulls/2/reviews')));
+    assert.deepEqual(published(), publicationsBeforeRetry);
     assert.equal(newestCheck().conclusion, 'success');
 
     const generation = store.get('1:2')?.generation;
@@ -231,6 +333,11 @@ void test('webhooks and polling keep the aggregate check current across reopen',
     await receive('check_run', 'completed', { check_run: { head_sha: 'head', app: { id: 42 } } });
     assert.equal(store.get('1:2')?.generation, generation);
     assert.equal(calls.length, requestCount);
+    await receive('check_suite', 'completed', { check_suite: { head_sha: 'head', app: { id: 42 } } });
+    assert.equal(calls.length, requestCount);
+    await receive('check_suite', 'rerequested', { check_suite: { head_sha: 'head', app: { id: 42 } } });
+    assert.ok(calls.length > requestCount);
+    assert.ok((store.get('1:2')?.generation ?? 0) > (generation ?? 0));
 
     status = 'pending';
     await receive('workflow_run', 'in_progress', { workflow_run: { head_sha: 'head' } });
@@ -240,6 +347,15 @@ void test('webhooks and polling keep the aggregate check current across reopen',
     assert.equal(newestCheck().conclusion, null);
     assert.equal(store.get('1:2')?.checkId, 11);
     assert.equal(checkRuns.get(10)?.conclusion, 'success');
+    const pendingCalls = calls.length;
+    t.mock.timers.setTime(Date.now() + 119_999);
+    fireDueTimers();
+    await runtime.drain();
+    assert.equal(calls.length, pendingCalls);
+    t.mock.timers.setTime(Date.now() + 1);
+    fireDueTimers();
+    await runtime.drain();
+    assert.ok(calls.length > pendingCalls);
     const pendingTarget = store.get('1:2');
     assert.ok(pendingTarget);
     store.put({ ...pendingTarget, checkId: 10 });
@@ -254,11 +370,28 @@ void test('webhooks and polling keep the aggregate check current across reopen',
 
     status = 'pending';
     baseSha = 'advanced-base';
-    t.mock.timers.tick(10_000);
+    const callsBeforePoll = calls.length;
+    t.mock.timers.setTime(Date.now() + 299_999);
+    fireDueTimers();
+    await runtime.drain();
+    assert.equal(calls.length, callsBeforePoll);
+    t.mock.timers.tick(1);
+    fireDueTimers();
     await runtime.drain();
     assert.equal(newestCheck().id, 12);
     assert.equal(newestCheck().status, 'in_progress');
     assert.equal(newestCheck().external_id, '1:2:head:advanced-base');
+
+    const unfinalizedTarget = store.get('1:2');
+    assert.ok(unfinalizedTarget);
+    store.put({ ...unfinalizedTarget, closed: true, closedChecksFinalized: false });
+    const callsBeforeClosedPoll = calls.length;
+    t.mock.timers.tick(120_000);
+    fireDueTimers();
+    await runtime.drain();
+    assert.equal(store.get('1:2')?.closedChecksFinalized, false);
+    assert.equal(calls.length, callsBeforeClosedPoll);
+    store.put(unfinalizedTarget);
 
     pullState = 'closed';
     await receive('pull_request', 'closed', { pull_request: pullRequest });
@@ -267,6 +400,11 @@ void test('webhooks and polling keep the aggregate check current across reopen',
     assert.equal(newestCheck().conclusion, 'cancelled');
     assert.equal(checkRuns.get(10)?.conclusion, 'success');
     assert.equal(checkRuns.get(11)?.conclusion, 'failure');
+    const closedCalls = calls.length;
+    t.mock.timers.setTime(Date.now() + 300_000);
+    fireDueTimers();
+    await runtime.drain();
+    assert.equal(calls.length, closedCalls);
 
     pullState = 'open';
     status = 'failure';
@@ -276,4 +414,33 @@ void test('webhooks and polling keep the aggregate check current across reopen',
     assert.equal(newestCheck().id, 13);
     assert.equal(store.get('1:2')?.checkId, 13);
     assert.deepEqual(unexpected, []);
+
+    let releasePull!: () => void;
+    let signalPullStarted!: () => void;
+    const pullStarted = new Promise<void>((resolve) => {
+        signalPullStarted = resolve;
+    });
+    const pullReleased = new Promise<void>((resolve) => {
+        releasePull = resolve;
+    });
+    pauseNextPull = (): Promise<void> => {
+        signalPullStarted();
+        return pullReleased;
+    };
+    await app.receive({
+        id: `delivery-${++deliveries}`,
+        name: 'workflow_run',
+        payload: {
+            action: 'completed',
+            repository,
+            installation,
+            workflow_run: { head_sha: 'head' },
+        },
+    } as Parameters<Probot['receive']>[0]);
+    await pullStarted;
+    const stopping = runtime.stop();
+    releasePull();
+    await stopping;
+    stopped = true;
+    assert.equal(scheduled.size, 0, 'in-flight reconciliation must not schedule timers after shutdown');
 });

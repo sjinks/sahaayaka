@@ -1,4 +1,4 @@
-interface QueueEntry {
+export interface QueueEntry {
     key: string;
     webhook: boolean;
     enqueuedAt: number;
@@ -19,7 +19,7 @@ export class WorkQueue {
         this.entries.set(key, { key, webhook, enqueuedAt: this.now() });
     }
 
-    public takeDue(dueAt: (key: string) => number): string | null {
+    public takeDue(dueAt: (key: string) => number): QueueEntry | null {
         let webhook: QueueEntry | undefined;
         let background: QueueEntry | undefined;
         for (const entry of this.entries.values()) {
@@ -38,7 +38,7 @@ export class WorkQueue {
         }
         this.entries.delete(selected.key);
         this.webhookBurst = selected.webhook ? this.webhookBurst + 1 : 0;
-        return selected.key;
+        return selected;
     }
 
     public nextDueAt(dueAt: (key: string) => number): number | null {

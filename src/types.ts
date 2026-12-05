@@ -22,6 +22,7 @@ export interface Target extends Repository {
     checkId: number | null;
     reviewId: number | null;
     signature: string | null;
+    signatureCheckId?: number | null | undefined;
     snapshotHash: string | null;
     closed: boolean;
     closedChecksFinalized?: boolean | undefined;
