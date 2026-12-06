@@ -171,12 +171,26 @@ export class Engine {
         if (target.closed || !this.current(target) || target.checkId === null) {
             return;
         }
-        await github.dismiss(target);
+        try {
+            await github.dismiss(target);
+        } catch (error) {
+            if (!isRateLimitError(error)) {
+                await this.publishFailure(target, github);
+            }
+            throw error;
+        }
         if (!this.current(target)) {
             return;
         }
         target.reviewId = null;
         this.store.put(target);
+        await this.publishFailure(target, github);
+    }
+
+    private async publishFailure(target: Target, github: Gateway): Promise<void> {
+        if (!this.current(target)) {
+            return;
+        }
         const checkId = await github.publish(
             target,
             'failure',

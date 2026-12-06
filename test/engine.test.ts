@@ -943,6 +943,131 @@ void test('evaluation failure revokes approval even when failure-check publicati
     assert.equal(store.get('1:2')?.checkId, 10);
 });
 
+void test('evaluation failure publishes failure despite repeated dismissal errors and retains approval for retry', async (t) => {
+    const { store } = fixture(t);
+    store.put({
+        ...target(),
+        checkId: 10,
+        reviewId: 20,
+        signature: JSON.stringify({ state: 'success', summary: 'CI passed.' }),
+    });
+    const fake = fakeGateway();
+    const error = new Error('dismissal unavailable');
+    let approved = true;
+    let remoteState = 'success';
+    let dismissalFails = true;
+    const gateway: Gateway = {
+        ...fake.gateway,
+        policy: () => Promise.reject(new Error('policy unavailable')),
+        dismiss: (current) => {
+            if (dismissalFails) {
+                assert.equal(current.reviewId, 20);
+                return Promise.reject(error);
+            }
+            approved = false;
+            return Promise.resolve();
+        },
+        publish: (current, state) => {
+            assert.equal(current.checkId, 10);
+            remoteState = state;
+            return Promise.resolve(10);
+        },
+    };
+    const engine = new Engine(store, () => 1_000);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        remoteState = 'success';
+        await assert.rejects(engine.reconcile('1:2', gateway), (caught: unknown) => caught === error);
+        assert.equal(remoteState, 'failure');
+        assert.equal(approved, true);
+        assert.equal(store.get('1:2')?.reviewId, 20);
+        assert.equal(store.get('1:2')?.signature, null);
+    }
+
+    dismissalFails = false;
+    await assert.rejects(engine.reconcile('1:2', gateway), /policy unavailable/u);
+    assert.equal(remoteState, 'failure');
+    assert.equal(approved, false);
+    assert.equal(store.get('1:2')?.reviewId, null);
+});
+
+void test('rate-limited failure-path dismissal preserves approval and suppresses publication', async (t) => {
+    const { store } = fixture(t);
+    const original = {
+        ...target(),
+        checkId: 10,
+        reviewId: 20,
+        signature: JSON.stringify({ state: 'success', summary: 'CI passed.' }),
+    };
+    store.put(original);
+    const fake = fakeGateway();
+    const error = Object.assign(new Error('dismissal rate limited'), { status: 429 });
+    const gateway: Gateway = {
+        ...fake.gateway,
+        policy: () => Promise.reject(new Error('policy unavailable')),
+        dismiss: () => Promise.reject(error),
+    };
+
+    await assert.rejects(new Engine(store).reconcile('1:2', gateway), (caught: unknown) => caught === error);
+    assert.equal(
+        fake.calls.some((call) => call.startsWith('publish:')),
+        false,
+    );
+    assert.deepEqual(store.get('1:2'), original);
+});
+
+void test('invalidation during failed dismissal suppresses stale failure publication and writes', async (t) => {
+    const { store } = fixture(t);
+    store.put({
+        ...target(),
+        checkId: 10,
+        reviewId: 20,
+        signature: JSON.stringify({ state: 'success', summary: 'CI passed.' }),
+    });
+    const newer = { ...target(), generation: 1, checkId: 11, reviewId: 21 };
+    const fake = fakeGateway();
+    const error = new Error('dismissal unavailable');
+    const gateway: Gateway = {
+        ...fake.gateway,
+        policy: () => Promise.reject(new Error('policy unavailable')),
+        dismiss: () => {
+            store.put(newer);
+            return Promise.reject(error);
+        },
+    };
+
+    await assert.rejects(new Engine(store).reconcile('1:2', gateway), (caught: unknown) => caught === error);
+    assert.equal(
+        fake.calls.some((call) => call.startsWith('publish:')),
+        false,
+    );
+    assert.deepEqual(store.get('1:2'), newer);
+});
+
+for (const rateLimited of [false, true]) {
+    void test(`failure publication ${rateLimited ? 'rate limit' : 'error'} propagates after failed dismissal without clearing approval`, async (t) => {
+        const { store } = fixture(t);
+        const original = {
+            ...target(),
+            checkId: 10,
+            reviewId: 20,
+            signature: JSON.stringify({ state: 'success', summary: 'CI passed.' }),
+        };
+        store.put(original);
+        const fake = fakeGateway();
+        const error = Object.assign(new Error('failure publication unavailable'), rateLimited ? { status: 429 } : {});
+        const gateway: Gateway = {
+            ...fake.gateway,
+            policy: () => Promise.reject(new Error('policy unavailable')),
+            dismiss: () => Promise.reject(new Error('dismissal unavailable')),
+            publish: () => Promise.reject(error),
+        };
+
+        await assert.rejects(new Engine(store).reconcile('1:2', gateway), (caught: unknown) => caught === error);
+        assert.deepEqual(store.get('1:2'), original);
+    });
+}
+
 void test('same-revision recovery completes an unrecorded replacement before deduplicating', async (t) => {
     const { store } = fixture(t);
     let now = 20_000;
