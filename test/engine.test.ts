@@ -376,6 +376,72 @@ void test('legacy success retains non-waiting history through error recovery bef
     assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'pending');
 });
 
+void test('deduplicated CI failures retain terminal history for later attempts across restart', async (t) => {
+    const { store, path, close } = fixture(t);
+    let now = 0;
+    const fake = fakeGateway();
+    fake.setPolicy({ timeoutSeconds: 60 });
+    const build = { key: 'head:build', name: 'build', appId: 1, status: 'completed', conclusion: 'failure', url: '' };
+    const lint = {
+        key: 'head:lint',
+        name: 'lint',
+        appId: 1,
+        status: 'in_progress',
+        conclusion: null,
+        attempt: '100:1',
+        url: '',
+    };
+    fake.setSnapshot({ checks: [build, lint], files: ['src/index.ts'] });
+    const engine = new Engine(store, () => now);
+    await engine.reconcile('1:2', fake.gateway);
+    const original = store.get('1:2');
+    assert.ok(original);
+    assert.deepEqual(JSON.parse(original.signature ?? 'null'), { state: 'failure', summary: 'build: failure' });
+    const publications = fake.calls.filter((call) => call.startsWith('publish:'));
+
+    now = 100_000;
+    fake.setSnapshot({ checks: [build, { ...lint, attempt: '100:2' }], files: ['src/index.ts'] });
+    assert.equal(await engine.reconcile('1:2', fake.gateway), 160_000);
+    assert.equal(store.get('1:2')?.startedAt, 100_000);
+    assert.equal(store.get('1:2')?.signature, original.signature);
+    assert.deepEqual(
+        fake.calls.filter((call) => call.startsWith('publish:')),
+        publications,
+    );
+    close();
+    const reopened = new Store(path);
+    t.after(() => reopened.close());
+    const restarted = new Engine(reopened, () => now);
+
+    now = 200_000;
+    fake.setSnapshot({ checks: [build, { ...lint, attempt: '100:3' }], files: ['src/index.ts'] });
+    assert.equal(await restarted.reconcile('1:2', fake.gateway), 260_000);
+    assert.equal(reopened.get('1:2')?.startedAt, 200_000);
+    assert.equal(reopened.get('1:2')?.signature, original.signature);
+    assert.deepEqual(
+        fake.calls.filter((call) => call.startsWith('publish:')),
+        publications,
+    );
+
+    now = 205_000;
+    fake.setSnapshot({
+        checks: [
+            { ...build, conclusion: 'success' },
+            { ...lint, attempt: '100:3' },
+        ],
+        files: ['src/index.ts'],
+    });
+    assert.equal(await restarted.reconcile('1:2', fake.gateway), 260_000);
+    assert.equal(reopened.get('1:2')?.startedAt, 200_000);
+    assert.equal((JSON.parse(reopened.get('1:2')?.signature ?? 'null') as Outcome).state, 'pending');
+    now = 230_000;
+    assert.equal(await restarted.reconcile('1:2', fake.gateway), 260_000);
+    now = 260_000;
+    assert.equal(await restarted.reconcile('1:2', fake.gateway), undefined);
+    assert.equal((JSON.parse(reopened.get('1:2')?.signature ?? 'null') as Outcome).state, 'failure');
+    assert.equal(reopened.get('1:2')?.startedAt, 200_000);
+});
+
 for (const change of ['different-check', 'new-attempt', 'status-only', 'unrelated-completion'] as const) {
     void test(`timed-out CI distinguishes ${change} from duplicate pending work`, async (t) => {
         const { store } = fixture(t);
@@ -1212,6 +1278,91 @@ for (const rateLimited of [false, true]) {
         assert.deepEqual(store.get('1:2'), original);
     });
 }
+
+for (const replacementExists of [false, true]) {
+    void test(`initial pending publication ${replacementExists ? 'recovers' : 'creates'} a check instead of using an obsolete stored ID`, async (t) => {
+        const { store } = fixture(t);
+        store.put({ ...target(), checkId: 10, reviewId: 20 });
+        const fake = fakeGateway();
+        // Only the remote check/review API is faked. A write to the missing ID
+        // fails as GitHub would, rather than silently accepting stale identity.
+        const remoteChecks = new Map<number, string>(replacementExists ? [[11, 'pending']] : []);
+        let approved = true;
+        const gateway: Gateway = {
+            ...fake.gateway,
+            dismiss: () => {
+                approved = false;
+                return Promise.resolve();
+            },
+            create: () => {
+                assert.equal(approved, false, 'revoke approval before recovering the aggregate check');
+                if (!remoteChecks.has(11)) {
+                    remoteChecks.set(11, 'pending');
+                }
+                return Promise.resolve(11);
+            },
+            publish: (current, state) => {
+                if (current.checkId === null || !remoteChecks.has(current.checkId)) {
+                    return Promise.reject(Object.assign(new Error('check not found'), { status: 404 }));
+                }
+                remoteChecks.set(current.checkId, state);
+                return Promise.resolve(current.checkId);
+            },
+        };
+        let now = 1_000;
+        const engine = new Engine(store, () => now);
+
+        assert.equal(await engine.reconcile('1:2', gateway), 11_000);
+        assert.equal(store.get('1:2')?.checkId, 11);
+        assert.equal(store.get('1:2')?.signatureCheckId, 11);
+        assert.equal(store.get('1:2')?.reviewId, null);
+        assert.deepEqual([...remoteChecks], [[11, 'pending']]);
+        now = 11_000;
+        assert.equal(await engine.reconcile('1:2', gateway), undefined);
+        assert.deepEqual([...remoteChecks], [[11, 'success']]);
+        assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'success');
+        await engine.reconcile('1:2', gateway);
+        assert.deepEqual([...remoteChecks], [[11, 'success']]);
+    });
+}
+
+void test('rate-limited check recovery suppresses pending publication to an obsolete stored ID', async (t) => {
+    const { store } = fixture(t);
+    store.put({ ...target(), checkId: 10, reviewId: 20 });
+    const fake = fakeGateway();
+    const error = Object.assign(new Error('check recovery rate limited'), { status: 429 });
+    const gateway: Gateway = { ...fake.gateway, create: () => Promise.reject(error) };
+
+    await assert.rejects(new Engine(store).reconcile('1:2', gateway), (caught: unknown) => caught === error);
+    assert.equal(store.get('1:2')?.checkId, 10);
+    assert.equal(store.get('1:2')?.signature, null);
+    assert.equal(store.get('1:2')?.reviewId, null);
+    assert.equal(
+        fake.calls.some((call) => call.startsWith('publish:')),
+        false,
+    );
+});
+
+void test('invalidation during recovery of an obsolete check suppresses stale publication and state writes', async (t) => {
+    const { store } = fixture(t);
+    store.put({ ...target(), checkId: 10 });
+    const newer = { ...target(), generation: 1, checkId: 12, reviewId: 21 };
+    const fake = fakeGateway();
+    const gateway: Gateway = {
+        ...fake.gateway,
+        create: () => {
+            store.put(newer);
+            return Promise.resolve(11);
+        },
+    };
+
+    assert.equal(await new Engine(store).reconcile('1:2', gateway), undefined);
+    assert.equal(
+        fake.calls.some((call) => call.startsWith('publish:')),
+        false,
+    );
+    assert.deepEqual(store.get('1:2'), newer);
+});
 
 void test('same-revision recovery completes an unrecorded replacement before deduplicating', async (t) => {
     const { store } = fixture(t);
