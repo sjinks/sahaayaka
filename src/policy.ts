@@ -46,20 +46,29 @@ function describe(check: Check): string {
     return `${check.name}: ${check.status === 'completed' ? (check.conclusion ?? 'unknown') : check.status}`;
 }
 
-export function hasPendingCI(snapshot: Snapshot, policy: Policy): boolean {
-    const applicable = policy.requiredChecks.filter((requirement) => applies(requirement, snapshot.files));
-    return (
-        snapshot.checks.some((check) => check.status !== 'completed') ||
-        applicable.some(
-            (requirement) =>
-                !snapshot.checks.some(
-                    (check) =>
-                        check.name === requirement.name &&
-                        (requirement.appId === undefined || check.appId === requirement.appId),
-                ),
-        ) ||
-        (!snapshot.checks.length && !applicable.length && !policy.allowEmpty)
+function missingRequirements(snapshot: Snapshot, policy: Policy): Policy['requiredChecks'] {
+    return policy.requiredChecks.filter(
+        (requirement) =>
+            applies(requirement, snapshot.files) &&
+            !snapshot.checks.some(
+                (check) =>
+                    check.name === requirement.name &&
+                    (requirement.appId === undefined || check.appId === requirement.appId),
+            ),
     );
+}
+
+export function pendingCIIdentities(snapshot: Snapshot, policy: Policy): string[] {
+    const identities = snapshot.checks
+        .filter((check) => check.status !== 'completed')
+        .map((check) => JSON.stringify([check.key, check.attempt ?? null]));
+    for (const requirement of missingRequirements(snapshot, policy)) {
+        identities.push(JSON.stringify(['missing', requirement.name, requirement.appId ?? null]));
+    }
+    if (!snapshot.checks.length && !identities.length && !policy.allowEmpty) {
+        identities.push(JSON.stringify(['empty']));
+    }
+    return identities;
 }
 
 export function evaluate(
@@ -80,16 +89,8 @@ export function evaluate(
 
     const waiting = snapshot.checks.filter((check) => check.status !== 'completed').map(describe);
     const applicable = policy.requiredChecks.filter((requirement) => applies(requirement, snapshot.files));
-    for (const requirement of applicable) {
-        if (
-            !snapshot.checks.some(
-                (check) =>
-                    check.name === requirement.name &&
-                    (requirement.appId === undefined || check.appId === requirement.appId),
-            )
-        ) {
-            waiting.push(`Missing required check: ${requirement.name}`);
-        }
+    for (const requirement of missingRequirements(snapshot, policy)) {
+        waiting.push(`Missing required check: ${requirement.name}`);
     }
 
     if (!snapshot.checks.length && !applicable.length && !policy.allowEmpty) {

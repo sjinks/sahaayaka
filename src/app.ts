@@ -141,7 +141,10 @@ export function register(
             );
         } catch (error) {
             const retryAt = retry.failure(key, error, target.installationId);
-            pending.enqueue(key, false, target.installationId);
+            const currentTarget = store.get(key);
+            if (currentTarget) {
+                pending.enqueue(key, false, currentTarget.installationId);
+            }
             reconcileStatus.failed += 1;
             reconcileStatus.lastFailureAt = Date.now();
             app.log.error(

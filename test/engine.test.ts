@@ -285,6 +285,106 @@ for (const change of ['different-check', 'new-attempt', 'status-only', 'unrelate
     });
 }
 
+for (const change of ['new-name', 'app-id', 'excluded-path', 'ignored-path', 'satisfied', 'duplicate'] as const) {
+    void test(`timed-out missing requirements handle ${change} policy changes without changing the snapshot`, async (t) => {
+        const { store } = fixture(t);
+        let now = 0;
+        const engine = new Engine(store, () => now);
+        const fake = fakeGateway();
+        const original = { name: 'missing-build', appId: 1 };
+        fake.setPolicy({ timeoutSeconds: 60, requiredChecks: [original] });
+        await engine.reconcile('1:2', fake.gateway);
+        now = 60_000;
+        assert.equal(await engine.reconcile('1:2', fake.gateway), undefined);
+        assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'failure');
+        const hash = store.get('1:2')?.snapshotHash;
+
+        const requirements: Policy['requiredChecks'] = [original];
+        if (change === 'app-id') {
+            requirements[0] = { ...original, appId: 2 };
+        } else if (change === 'excluded-path') {
+            requirements.push({ name: 'security', paths: ['docs/**'] });
+        } else if (change === 'ignored-path') {
+            requirements.push({ name: 'security', paths: ['src/**'], ignorePaths: ['src/**'] });
+        } else if (change === 'satisfied') {
+            requirements.push({ name: 'build', appId: 1 });
+        } else if (change === 'duplicate') {
+            requirements.push(original);
+        } else {
+            requirements.push({ name: 'security', appId: 2, paths: ['src/**'] });
+        }
+        fake.setPolicy({ timeoutSeconds: 60, requiredChecks: requirements });
+        now = 100_000;
+        const fresh = change === 'new-name' || change === 'app-id';
+        assert.equal(await engine.reconcile('1:2', fake.gateway), fresh ? 160_000 : undefined);
+        assert.equal(store.get('1:2')?.snapshotHash, hash);
+        assert.equal(store.get('1:2')?.startedAt, fresh ? 100_000 : 0);
+        assert.equal(
+            (JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state,
+            fresh ? 'pending' : 'failure',
+        );
+        now = 120_000;
+        assert.equal(await engine.reconcile('1:2', fake.gateway), fresh ? 160_000 : undefined);
+        assert.equal(store.get('1:2')?.startedAt, fresh ? 100_000 : 0);
+    });
+}
+
+for (const missing of [false, true]) {
+    for (const restoredAt of [59_999, 60_000, 100_000]) {
+        void test(`legacy ${missing ? 'missing' : 'running'} CI keeps its original deadline at ${restoredAt} after restart`, async (t) => {
+            const { store, path, close } = fixture(t);
+            let now = 0;
+            const fake = fakeGateway();
+            fake.setPolicy({ timeoutSeconds: 60, requiredChecks: [{ name: 'build' }] });
+            fake.setSnapshot({
+                checks: missing
+                    ? []
+                    : [
+                          {
+                              key: 'head:build',
+                              name: 'build',
+                              appId: 1,
+                              status: 'in_progress',
+                              conclusion: null,
+                              url: '',
+                          },
+                      ],
+                files: ['src/index.ts'],
+            });
+            const engine = new Engine(store, () => now);
+            await engine.reconcile('1:2', fake.gateway);
+            now = restoredAt;
+            await engine.reconcile('1:2', fake.gateway);
+            const legacy = store.get('1:2');
+            assert.ok(legacy);
+            delete legacy.ciWaiting;
+            delete legacy.ciDeadline;
+            delete legacy.pendingChecks;
+            store.put(legacy);
+            close();
+            const reopened = new Store(path);
+            t.after(() => reopened.close());
+            const publications = fake.calls.filter((call) => call.startsWith('publish:'));
+
+            const restarted = new Engine(reopened, () => now);
+            const deadline = restoredAt < 60_000 ? 60_000 : undefined;
+            assert.equal(await restarted.reconcile('1:2', fake.gateway), deadline);
+            assert.equal(reopened.get('1:2')?.startedAt, 0);
+            assert.equal(reopened.get('1:2')?.ciDeadline, 60_000);
+            assert.equal(
+                (JSON.parse(reopened.get('1:2')?.signature ?? 'null') as Outcome).state,
+                restoredAt < 60_000 ? 'pending' : 'failure',
+            );
+            assert.deepEqual(
+                fake.calls.filter((call) => call.startsWith('publish:')),
+                publications,
+            );
+            assert.equal(await restarted.reconcile('1:2', fake.gateway), deadline);
+            assert.equal(reopened.get('1:2')?.startedAt, 0);
+        });
+    }
+}
+
 void test('policy-induced pending CI restarts timeout without changing the checks snapshot', async (t) => {
     const { store } = fixture(t);
     let now = 0;
