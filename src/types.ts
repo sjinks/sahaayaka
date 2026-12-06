@@ -24,6 +24,9 @@ export interface Target extends Repository {
     signature: string | null;
     signatureCheckId?: number | null | undefined;
     snapshotHash: string | null;
+    // Retain a terminal CI outcome until fresh pending work consumes it (null).
+    // Undefined identifies legacy rows whose history still comes from signature.
+    ciTerminalState?: 'success' | 'failure' | null | undefined;
     ciWaiting?: boolean | undefined;
     ciDeadline?: number | undefined;
     pendingChecks?: string[] | undefined;

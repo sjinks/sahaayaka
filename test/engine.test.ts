@@ -233,6 +233,149 @@ void test('fresh pending CI after success restarts timeout but duplicate snapsho
     assert.equal(store.get('1:2')?.startedAt, 100_000);
 });
 
+for (const work of ['duplicate', 'new-attempt', 'missing'] as const) {
+    void test(`timeout history survives error recovery and restart for ${work} CI`, async (t) => {
+        const { store, path, close } = fixture(t);
+        let now = 0;
+        const engine = new Engine(store, () => now);
+        const fake = fakeGateway();
+        fake.setPolicy({ timeoutSeconds: 60 });
+        const running = {
+            key: 'head:build',
+            attempt: '100:1',
+            name: 'build',
+            appId: 1,
+            status: 'queued',
+            conclusion: null,
+            url: '',
+        };
+        fake.setSnapshot({ checks: [running], files: ['src/index.ts'] });
+        await engine.reconcile('1:2', fake.gateway);
+        now = 60_000;
+        await engine.reconcile('1:2', fake.gateway);
+        assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'failure');
+
+        const policyError = new Error('policy unavailable');
+        now = 70_000;
+        await assert.rejects(
+            engine.reconcile('1:2', { ...fake.gateway, policy: () => Promise.reject(policyError) }),
+            (caught: unknown) => caught === policyError,
+        );
+        assert.equal(store.get('1:2')?.signature, null);
+        const rateLimit = Object.assign(new Error('snapshot rate limited'), { status: 429 });
+        await assert.rejects(
+            engine.reconcile('1:2', { ...fake.gateway, snapshot: () => Promise.reject(rateLimit) }),
+            (caught: unknown) => caught === rateLimit,
+        );
+        assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'pending');
+        close();
+        const reopened = new Store(path);
+        t.after(() => reopened.close());
+        const restarted = new Engine(reopened, () => now);
+
+        now = 100_000;
+        const checks = [{ ...running, status: 'in_progress', attempt: work === 'new-attempt' ? '100:2' : '100:1' }];
+        fake.setSnapshot({ checks, files: ['src/index.ts'] });
+        if (work === 'missing') {
+            fake.setPolicy({ timeoutSeconds: 60, requiredChecks: [{ name: 'security' }] });
+        }
+        const fresh = work !== 'duplicate';
+        assert.equal(await restarted.reconcile('1:2', fake.gateway), fresh ? 160_000 : undefined);
+        assert.equal(reopened.get('1:2')?.startedAt, fresh ? 100_000 : 0);
+        assert.equal(reopened.get('1:2')?.ciDeadline, fresh ? 160_000 : 60_000);
+        assert.equal(
+            (JSON.parse(reopened.get('1:2')?.signature ?? 'null') as Outcome).state,
+            fresh ? 'pending' : 'failure',
+        );
+
+        now = 120_000;
+        assert.equal(await restarted.reconcile('1:2', fake.gateway), fresh ? 160_000 : undefined);
+        assert.equal(reopened.get('1:2')?.startedAt, fresh ? 100_000 : 0);
+        if (fresh) {
+            // Once fresh work has consumed the terminal history, more CI in the
+            // same pending cycle must not extend its timeout again.
+            fake.setSnapshot({
+                checks: [...checks, { ...running, key: 'head:lint', name: 'lint' }],
+                files: ['src/index.ts'],
+            });
+            assert.equal(await restarted.reconcile('1:2', fake.gateway), 160_000);
+            assert.equal(reopened.get('1:2')?.startedAt, 100_000);
+            now = 160_000;
+            assert.equal(await restarted.reconcile('1:2', fake.gateway), undefined);
+            assert.equal((JSON.parse(reopened.get('1:2')?.signature ?? 'null') as Outcome).state, 'failure');
+        }
+    });
+}
+
+for (const terminal of ['success', 'failure'] as const) {
+    void test(`fresh CI after ${terminal} re-enters settling with a new timeout across restart`, async (t) => {
+        const { store, path, close } = fixture(t);
+        let now = 0;
+        const engine = new Engine(store, () => now);
+        const fake = fakeGateway();
+        fake.setPolicy({ timeoutSeconds: 60 });
+        const build = {
+            key: 'head:build',
+            attempt: '100:1',
+            name: 'build',
+            appId: 1,
+            status: 'completed',
+            conclusion: 'success',
+            url: '',
+        };
+        fake.setSnapshot({
+            checks: [{ ...build, status: terminal === 'failure' ? 'in_progress' : 'completed' }],
+            files: ['src/index.ts'],
+        });
+        await engine.reconcile('1:2', fake.gateway);
+        now = 60_000;
+        await engine.reconcile('1:2', fake.gateway);
+        assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, terminal);
+
+        now = 100_000;
+        fake.setSnapshot({ checks: [build, { ...build, key: 'head:lint', name: 'lint' }], files: ['src/index.ts'] });
+        assert.equal(await engine.reconcile('1:2', fake.gateway), 110_000);
+        assert.deepEqual(JSON.parse(store.get('1:2')?.signature ?? 'null'), {
+            state: 'pending',
+            summary: 'Waiting for additional CI runs to appear.',
+        });
+        close();
+        const reopened = new Store(path);
+        t.after(() => reopened.close());
+
+        now = 105_000;
+        fake.setSnapshot({
+            checks: [{ ...build, attempt: '100:2', status: 'in_progress', conclusion: null }],
+            files: ['src/index.ts'],
+        });
+        const restarted = new Engine(reopened, () => now);
+        assert.equal(await restarted.reconcile('1:2', fake.gateway), 165_000);
+        assert.equal(reopened.get('1:2')?.startedAt, 105_000);
+        assert.equal((JSON.parse(reopened.get('1:2')?.signature ?? 'null') as Outcome).state, 'pending');
+        now = 120_000;
+        assert.equal(await restarted.reconcile('1:2', fake.gateway), 165_000);
+        assert.equal(reopened.get('1:2')?.startedAt, 105_000);
+    });
+}
+
+void test('legacy success retains non-waiting history through error recovery before observing new CI', async (t) => {
+    const { store } = fixture(t);
+    store.put({ ...target(), checkId: 10, signature: JSON.stringify({ state: 'success', summary: 'CI passed.' }) });
+    let now = 100_000;
+    const engine = new Engine(store, () => now);
+    const fake = fakeGateway();
+    fake.setPolicy({ timeoutSeconds: 60, requiredChecks: [{ name: 'security' }] });
+    await assert.rejects(
+        engine.reconcile('1:2', { ...fake.gateway, snapshot: () => Promise.reject(new Error('snapshot unavailable')) }),
+        /snapshot unavailable/u,
+    );
+    assert.equal(store.get('1:2')?.signature, null);
+    now = 110_000;
+    assert.equal(await engine.reconcile('1:2', fake.gateway), 170_000);
+    assert.equal(store.get('1:2')?.startedAt, 110_000);
+    assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'pending');
+});
+
 for (const change of ['different-check', 'new-attempt', 'status-only', 'unrelated-completion'] as const) {
     void test(`timed-out CI distinguishes ${change} from duplicate pending work`, async (t) => {
         const { store } = fixture(t);
@@ -357,6 +500,7 @@ for (const missing of [false, true]) {
             await engine.reconcile('1:2', fake.gateway);
             const legacy = store.get('1:2');
             assert.ok(legacy);
+            delete legacy.ciTerminalState;
             delete legacy.ciWaiting;
             delete legacy.ciDeadline;
             delete legacy.pendingChecks;
@@ -398,6 +542,7 @@ for (const work of ['running', 'missing', 'unchanged'] as const) {
         const legacy = store.get('1:2');
         assert.ok(legacy);
         assert.equal((JSON.parse(legacy.signature ?? 'null') as Outcome).state, 'success');
+        delete legacy.ciTerminalState;
         delete legacy.ciWaiting;
         delete legacy.ciDeadline;
         delete legacy.pendingChecks;
