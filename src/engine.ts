@@ -252,7 +252,7 @@ export class Engine {
             target.reviewId = null;
             this.store.put(target);
         }
-        if (target.checkId === null) {
+        if (target.checkId === null || target.signature === null) {
             const checkId = await github.create(target);
             if (!this.current(target)) {
                 return undefined;
@@ -304,11 +304,11 @@ export class Engine {
             target.checkId = checkId;
             target.signature = signature;
             target.signatureCheckId = checkId;
-            if (outcome.state !== 'pending') {
-                target.ciTerminalState = outcome.state;
-            }
-            this.store.put(target);
         }
+        if (outcome.state !== 'pending') {
+            target.ciTerminalState = outcome.state;
+        }
+        this.store.put(target);
         if (outcome.state === 'success' && approval.approve && target.reviewId === null) {
             const reviewId = await github.approve(target, approval.commentOnApproval);
             if (!this.current(target)) {
