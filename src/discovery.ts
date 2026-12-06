@@ -153,7 +153,12 @@ function discoveredTarget(
         signatureCheckId: reset ? null : (old?.signatureCheckId ?? null),
         snapshotHash: reset ? null : (old?.snapshotHash ?? null),
         ...(!reset && old
-            ? { ciWaiting: old.ciWaiting, ciDeadline: old.ciDeadline, pendingChecks: old.pendingChecks }
+            ? {
+                  ciTerminalState: old.ciTerminalState,
+                  ciWaiting: old.ciWaiting,
+                  ciDeadline: old.ciDeadline,
+                  pendingChecks: old.pendingChecks,
+              }
             : {}),
         closed: false,
     };

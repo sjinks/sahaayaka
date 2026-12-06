@@ -9,6 +9,18 @@ export function revisionChanged(target: Target, pull: Pull): boolean {
     return target.headSha !== pull.headSha || target.baseSha !== pull.baseSha || target.mergeSha !== pull.mergeSha;
 }
 
+function terminalCIState(target: Target): 'success' | 'failure' | null {
+    if (target.ciTerminalState !== undefined) {
+        return target.ciTerminalState;
+    }
+    // Legacy rows have no separate CI history; seed it before publication can
+    // replace their terminal signature with a pending reconciliation result.
+    if (target.signature === null || target.signature.includes('"state":"pending"')) {
+        return null;
+    }
+    return target.signature.includes('"state":"success"') ? 'success' : 'failure';
+}
+
 export class Engine {
     public constructor(
         private readonly store: Store,
@@ -18,11 +30,12 @@ export class Engine {
     public invalidate(key: string): void {
         const target = this.store.get(key);
         if (target) {
-            const terminal = target.signature !== null && !target.signature.includes('"state":"pending"');
+            const terminal = terminalCIState(target) !== null;
             this.store.put({
                 ...target,
                 generation: target.generation + 1,
                 signature: null,
+                ciTerminalState: null,
                 activityAt: this.now(),
                 startedAt: terminal ? this.now() : target.startedAt,
                 closed: false,
@@ -56,6 +69,7 @@ export class Engine {
         ) {
             return;
         }
+        target.ciTerminalState = terminalCIState(target);
         try {
             const pull = await github.pull(target);
             if (pull.closed) {
@@ -86,9 +100,8 @@ export class Engine {
             const waiting = pendingChecks.length > 0;
             const previousPending = target.pendingChecks;
             const newlyPending = pendingChecks.some((check) => !previousPending?.includes(check));
-            const terminal = target.signature !== null && !target.signature.includes('"state":"pending"');
-            const legacySuccess =
-                target.ciWaiting === undefined && target.signature?.includes('"state":"success"') === true;
+            const terminal = target.ciTerminalState !== null;
+            const legacySuccess = target.ciWaiting === undefined && target.ciTerminalState === 'success';
             // Successful legacy gates were not waiting. Other legacy rows establish
             // a baseline without restarting work that may already have timed out.
             if (
@@ -97,6 +110,7 @@ export class Engine {
                 (target.ciWaiting === false || legacySuccess || (previousPending !== undefined && newlyPending))
             ) {
                 target.startedAt = this.now();
+                target.ciTerminalState = null;
             }
             target.pendingChecks = pendingChecks;
             if (hash !== target.snapshotHash) {
@@ -220,6 +234,7 @@ export class Engine {
                 reviewId: null,
                 signature: null,
                 snapshotHash: null,
+                ciTerminalState: null,
                 ciWaiting: undefined,
                 ciDeadline: undefined,
                 pendingChecks: undefined,
@@ -289,6 +304,9 @@ export class Engine {
             target.checkId = checkId;
             target.signature = signature;
             target.signatureCheckId = checkId;
+            if (outcome.state !== 'pending') {
+                target.ciTerminalState = outcome.state;
+            }
             this.store.put(target);
         }
         if (outcome.state === 'success' && approval.approve && target.reviewId === null) {

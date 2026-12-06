@@ -72,6 +72,7 @@ for (const revision of ['head', 'base', 'draft', 'ready', 'unchanged'] as const)
             signature: 'published-success',
             signatureCheckId: 123,
             snapshotHash: 'old-snapshot',
+            ciTerminalState: 'success',
             ciWaiting: true,
             ciDeadline: 61_000,
             closed: false,
@@ -154,6 +155,7 @@ for (const revision of ['head', 'base', 'draft', 'ready', 'unchanged'] as const)
                 signatureCheckId: null,
                 snapshotHash: null,
             };
+            delete expected.ciTerminalState;
             delete expected.ciWaiting;
             delete expected.ciDeadline;
             assert.deepEqual(store.get('1:10'), expected);
