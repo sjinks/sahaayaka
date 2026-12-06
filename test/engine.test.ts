@@ -808,6 +808,141 @@ void test('an evaluation error revokes an existing approval while publishing fai
     assert.equal(store.get('1:2')?.reviewId, null);
 });
 
+for (const recorded of [false, true]) {
+    for (const rateLimited of [false, true]) {
+        void test(`discovery-reset targets revoke ${recorded ? 'recorded' : 'unrecorded'} approvals before ${rateLimited ? 'rate-limited' : 'failed'} check creation`, async (t) => {
+            const { store } = fixture(t);
+            // Discovery has already persisted the changed revision and reset its check state.
+            store.put({
+                ...target(),
+                headSha: 'new-head',
+                baseSha: 'new-base',
+                generation: 1,
+                reviewId: recorded ? 20 : null,
+            });
+            const fake = fakeGateway();
+            fake.setPull({ headSha: 'new-head', baseSha: 'new-base' });
+            let approved = true;
+            let approvedAtCreate: boolean | undefined;
+            const error = Object.assign(
+                new Error('check creation failed'),
+                rateLimited
+                    ? {
+                          status: 429,
+                          response: { headers: { 'retry-after': '30' } },
+                      }
+                    : {},
+            );
+            const gateway: Gateway = {
+                ...fake.gateway,
+                dismiss: () => {
+                    approved = false;
+                    return Promise.resolve();
+                },
+                create: () => {
+                    approvedAtCreate = approved;
+                    return Promise.reject(error);
+                },
+            };
+
+            await assert.rejects(new Engine(store).reconcile('1:2', gateway), (caught: unknown) => caught === error);
+            assert.equal(approvedAtCreate, false, 'revoke remote approval before the replacement check request');
+            assert.equal(approved, false);
+            assert.equal(store.get('1:2')?.reviewId, null);
+            assert.equal(store.get('1:2')?.checkId, null);
+        });
+    }
+}
+
+void test('failed approval dismissal blocks replacement creation and remains retryable', async (t) => {
+    const { store } = fixture(t);
+    store.put({ ...target(), reviewId: 20 });
+    const fake = fakeGateway();
+    let creates = 0;
+    const error = new Error('dismissal failed');
+    const gateway: Gateway = {
+        ...fake.gateway,
+        dismiss: () => Promise.reject(error),
+        create: () => {
+            creates += 1;
+            return Promise.resolve(10);
+        },
+    };
+    const engine = new Engine(store, () => 1_000);
+    await assert.rejects(engine.reconcile('1:2', gateway), (caught: unknown) => caught === error);
+    assert.equal(creates, 0);
+    assert.equal(store.get('1:2')?.reviewId, 20);
+    assert.equal(store.get('1:2')?.checkId, null);
+
+    assert.equal(await engine.reconcile('1:2', fake.gateway), 11_000);
+    assert.equal(store.get('1:2')?.reviewId, null);
+    assert.equal(store.get('1:2')?.checkId, 10);
+});
+
+void test(
+    'invalidation during pre-creation dismissal suppresses stale check creation and writes',
+    { timeout: 5_000 },
+    async (t) => {
+        const { store } = fixture(t);
+        store.put({ ...target(), reviewId: 20 });
+        const fake = fakeGateway();
+        const entered = deferred<undefined>();
+        const resume = deferred<undefined>();
+        let creates = 0;
+        const gateway: Gateway = {
+            ...fake.gateway,
+            dismiss: async () => {
+                entered.resolve(undefined);
+                await resume.promise;
+            },
+            create: () => {
+                creates += 1;
+                return Promise.resolve(10);
+            },
+        };
+        const running = new Engine(store).reconcile('1:2', gateway);
+        await entered.promise;
+        const newer = { ...target(), generation: 1, checkId: 11, reviewId: 21 };
+        store.put(newer);
+        resume.resolve(undefined);
+        assert.equal(await running, undefined);
+        assert.equal(creates, 0);
+        assert.deepEqual(store.get('1:2'), newer);
+    },
+);
+
+void test('evaluation failure revokes approval even when failure-check publication fails', async (t) => {
+    const { store } = fixture(t);
+    store.put({
+        ...target(),
+        checkId: 10,
+        reviewId: 20,
+        signature: JSON.stringify({ state: 'success', summary: 'Previous revision passed.' }),
+    });
+    const fake = fakeGateway();
+    let approved = true;
+    let approvedAtPublish: boolean | undefined;
+    const error = new Error('failure publication failed');
+    const gateway: Gateway = {
+        ...fake.gateway,
+        policy: () => Promise.reject(new Error('policy unavailable')),
+        dismiss: () => {
+            approved = false;
+            return Promise.resolve();
+        },
+        publish: () => {
+            approvedAtPublish = approved;
+            return Promise.reject(error);
+        },
+    };
+
+    await assert.rejects(new Engine(store).reconcile('1:2', gateway), (caught: unknown) => caught === error);
+    assert.equal(approvedAtPublish, false);
+    assert.equal(approved, false);
+    assert.equal(store.get('1:2')?.reviewId, null);
+    assert.equal(store.get('1:2')?.checkId, 10);
+});
+
 void test('same-revision recovery completes an unrecorded replacement before deduplicating', async (t) => {
     const { store } = fixture(t);
     let now = 20_000;
