@@ -9,7 +9,7 @@ import { Engine } from '../src/engine.js';
 import type { Gateway, Pull } from '../src/github.js';
 import { type Policy, policySchema } from '../src/policy.js';
 import { Store } from '../src/store.js';
-import type { Snapshot, Target } from '../src/types.js';
+import type { Outcome, Snapshot, Target } from '../src/types.js';
 
 function target(): Target {
     return {
@@ -69,6 +69,7 @@ function fakeGateway(): {
     setSnapshot: (value: Snapshot) => void;
 } {
     const calls: string[] = [];
+    const remoteChecks = new Map<string, number>();
     let pull: Pull = { headSha: 'head', baseSha: 'base', mergeSha: null, draft: false, closed: false, changedFiles: 1 };
     let policy: Policy = policySchema.parse({ settleSeconds: 10 });
     let snapshot: Snapshot = {
@@ -88,8 +89,16 @@ function fakeGateway(): {
             calls.push('snapshot');
             return Promise.resolve(snapshot);
         },
-        create() {
+        create(target) {
+            const externalId = `${target.key}:${target.headSha}:${target.baseSha}`;
+            const existing = remoteChecks.get(externalId);
+            if (existing !== undefined) {
+                calls.push('recover');
+                return Promise.resolve(existing);
+            }
+
             calls.push('create');
+            remoteChecks.set(externalId, 10);
             return Promise.resolve(10);
         },
         publish(target, state) {
@@ -139,8 +148,89 @@ void test('settling returns the exact deadline and rechecks CI before success', 
         checks: [{ key: 'head:build', name: 'build', appId: 1, status: 'in_progress', conclusion: null, url: '' }],
         files: ['src/index.ts'],
     });
-    assert.equal(await engine.reconcile('1:2', gateway), undefined);
+    assert.equal(await engine.reconcile('1:2', gateway), 3_600_000);
     assert.equal(calls.includes('publish:success'), false);
+});
+
+void test('policy changes while fetching CI prevent stale success and approval', async (t) => {
+    const { store } = fixture(t);
+    let now = 1_000;
+    const engine = new Engine(store, () => now);
+    const fake = fakeGateway();
+    fake.setPolicy({ approve: true });
+    await engine.reconcile('1:2', fake.gateway);
+
+    now = 11_000;
+    const gateway: Gateway = {
+        ...fake.gateway,
+        async snapshot(target, pull) {
+            const snapshot = await fake.gateway.snapshot(target, pull);
+            fake.setPolicy({ approve: false, requiredChecks: [{ name: 'security' }] });
+            return snapshot;
+        },
+    };
+
+    assert.equal(await engine.reconcile('1:2', gateway), 3_600_000);
+    assert.deepEqual(JSON.parse(store.get('1:2')?.signature ?? 'null'), {
+        state: 'pending',
+        summary: 'Missing required check: security',
+    });
+    assert.equal(fake.calls.includes('publish:success'), false);
+    assert.equal(store.get('1:2')?.reviewId, null);
+});
+
+for (const missing of [false, true]) {
+    void test(`CI timeout expires exactly at its deadline for ${missing ? 'missing' : 'running'} checks`, async (t) => {
+        const { store } = fixture(t);
+        let now = 59_999;
+        const engine = new Engine(store, () => now);
+        const fake = fakeGateway();
+        fake.setPolicy({ timeoutSeconds: 60, requiredChecks: [{ name: 'build' }] });
+        fake.setSnapshot({
+            checks: missing
+                ? []
+                : [{ key: 'head:build', name: 'build', appId: 1, status: 'in_progress', conclusion: null, url: '' }],
+            files: ['src/index.ts'],
+        });
+
+        assert.equal(await engine.reconcile('1:2', fake.gateway), 60_000);
+        assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'pending');
+        now = 60_000;
+        assert.equal(await engine.reconcile('1:2', fake.gateway), undefined);
+        const outcome = JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome;
+        assert.equal(outcome.state, 'failure');
+        assert.ok(outcome.summary.startsWith('Timed out waiting for CI.\n'));
+        assert.equal(store.get('1:2')?.ciWaiting, true);
+        now = 61_000;
+        await engine.reconcile('1:2', fake.gateway);
+        assert.equal(store.get('1:2')?.startedAt, 0);
+    });
+}
+
+void test('fresh pending CI after success restarts timeout but duplicate snapshots do not', async (t) => {
+    const { store } = fixture(t);
+    let now = 1_000;
+    const engine = new Engine(store, () => now);
+    const fake = fakeGateway();
+    fake.setPolicy({ timeoutSeconds: 60 });
+    await engine.reconcile('1:2', fake.gateway);
+    now = 11_000;
+    await engine.reconcile('1:2', fake.gateway);
+    assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'success');
+
+    now = 100_000;
+    fake.setSnapshot({
+        checks: [{ key: 'head:build', name: 'build', appId: 1, status: 'in_progress', conclusion: null, url: '' }],
+        files: ['src/index.ts'],
+    });
+    assert.equal(await engine.reconcile('1:2', fake.gateway), 160_000);
+    assert.equal(store.get('1:2')?.startedAt, 100_000);
+    assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'pending');
+
+    now = 120_000;
+    engine.invalidateSnapshot('1:2');
+    assert.equal(await engine.reconcile('1:2', fake.gateway), 160_000);
+    assert.equal(store.get('1:2')?.startedAt, 100_000);
 });
 
 void test('unchanged CI notifications preserve settling and do not republish', async (t) => {
@@ -463,6 +553,36 @@ void test('an evaluation error revokes an existing approval while publishing fai
     assert.ok(fake.calls.includes('publish:failure'));
     assert.ok(fake.calls.filter((call) => call === 'dismiss').length > dismisses);
     assert.equal(store.get('1:2')?.reviewId, null);
+});
+
+void test('same-revision recovery completes an unrecorded replacement before deduplicating', async (t) => {
+    const { store } = fixture(t);
+    let now = 20_000;
+    const engine = new Engine(store, () => now);
+    const fake = fakeGateway();
+    await engine.reconcile('1:2', fake.gateway);
+    now += 11_000;
+    await engine.reconcile('1:2', fake.gateway);
+    const completed = store.get('1:2');
+    assert.ok(completed);
+    assert.equal(completed.signatureCheckId, 10);
+
+    // Simulate a remote pending replacement whose ID was lost in a crash.
+    const gateway: Gateway = {
+        ...fake.gateway,
+        create: () => Promise.resolve(11),
+    };
+    const published = t.mock.method(gateway, 'publish');
+    await engine.reconcile('1:2', gateway);
+    assert.equal(published.mock.callCount(), 1);
+    assert.equal(published.mock.calls[0]?.arguments[0].checkId, 11);
+    assert.equal(published.mock.calls[0]?.arguments[1], 'success');
+    assert.equal(store.get('1:2')?.checkId, 11);
+    assert.equal(store.get('1:2')?.signatureCheckId, 11);
+    assert.equal(store.get('1:2')?.signature, completed.signature);
+
+    await engine.reconcile('1:2', gateway);
+    assert.equal(published.mock.callCount(), 1, 'the recovered completed check must not be republished');
 });
 
 void test('a failed evaluation can publish success again after recovery', async (t) => {

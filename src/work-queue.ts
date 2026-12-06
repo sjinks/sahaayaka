@@ -1,5 +1,6 @@
 export interface QueueEntry {
     key: string;
+    installationId?: number | undefined;
     webhook: boolean;
     enqueuedAt: number;
 }
@@ -10,20 +11,21 @@ export class WorkQueue {
 
     public constructor(private readonly now: () => number = Date.now) {}
 
-    public enqueue(key: string, webhook: boolean): void {
+    public enqueue(key: string, webhook: boolean, installationId?: number): void {
         const existing = this.entries.get(key);
         if (existing) {
             existing.webhook ||= webhook;
+            existing.installationId = installationId ?? existing.installationId;
             return;
         }
-        this.entries.set(key, { key, webhook, enqueuedAt: this.now() });
+        this.entries.set(key, { key, installationId, webhook, enqueuedAt: this.now() });
     }
 
-    public takeDue(dueAt: (key: string) => number): QueueEntry | null {
+    public takeDue(dueAt: (key: string, installationId?: number) => number): QueueEntry | null {
         let webhook: QueueEntry | undefined;
         let background: QueueEntry | undefined;
         for (const entry of this.entries.values()) {
-            if (dueAt(entry.key) > this.now()) {
+            if (dueAt(entry.key, entry.installationId) > this.now()) {
                 continue;
             }
             if (entry.webhook) {
@@ -41,16 +43,16 @@ export class WorkQueue {
         return selected;
     }
 
-    public nextDueAt(dueAt: (key: string) => number): number | null {
+    public nextDueAt(dueAt: (key: string, installationId?: number) => number): number | null {
         let next: number | null = null;
         for (const entry of this.entries.values()) {
-            const due = dueAt(entry.key);
+            const due = dueAt(entry.key, entry.installationId);
             next = next === null ? due : Math.min(next, due);
         }
         return next;
     }
 
-    public stats(dueAt: (key: string) => number): {
+    public stats(dueAt: (key: string, installationId?: number) => number): {
         webhook: number;
         background: number;
         oldestEnqueuedAt: number | null;
@@ -68,7 +70,7 @@ export class WorkQueue {
             }
             oldestEnqueuedAt =
                 oldestEnqueuedAt === null ? entry.enqueuedAt : Math.min(oldestEnqueuedAt, entry.enqueuedAt);
-            deferred += Number(dueAt(entry.key) > this.now());
+            deferred += Number(dueAt(entry.key, entry.installationId) > this.now());
         }
         return { webhook, background, oldestEnqueuedAt, deferred };
     }

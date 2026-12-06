@@ -53,16 +53,16 @@ export function register(
         );
     }
 
-    function dueAt(key: string): number {
-        return retry.dueAt(key, store.get(key)?.installationId);
+    function dueAt(key: string, installationId?: number): number {
+        return retry.dueAt(key, installationId);
     }
 
-    function scheduleSettling(key: string, settleAt: number): void {
+    function scheduleSettling(key: string, settleAt: number, installationId: number): void {
         const timer = timers.setTimeout(
             () => {
                 settlingTimers.delete(key);
                 if (!stopping) {
-                    pending.enqueue(key, false);
+                    pending.enqueue(key, false, installationId);
                     // eslint-disable-next-line @typescript-eslint/no-use-before-define
                     startWork();
                 }
@@ -78,7 +78,7 @@ export function register(
         if (!target || target.closed || !shouldReconcile(target)) {
             return;
         }
-        const delay = target.signature === null || target.signature.includes('"state":"pending"') ? 120_000 : 300_000;
+        const delay = Math.max(interval, target.ciWaiting === true ? 120_000 : 300_000);
         const timer = timers.setTimeout(() => {
             pollingTimers.delete(key);
             const current = store.get(key);
@@ -121,7 +121,7 @@ export function register(
             const settleAt = await engine.reconcile(key, github);
             if (!stopping) {
                 if (settleAt !== undefined) {
-                    scheduleSettling(key, settleAt);
+                    scheduleSettling(key, settleAt, target.installationId);
                 }
                 schedulePolling(key);
             }
@@ -141,7 +141,7 @@ export function register(
             );
         } catch (error) {
             const retryAt = retry.failure(key, error, target.installationId);
-            pending.enqueue(key, false);
+            pending.enqueue(key, false, target.installationId);
             reconcileStatus.failed += 1;
             reconcileStatus.lastFailureAt = Date.now();
             app.log.error(
@@ -222,7 +222,11 @@ export function register(
         if (invalidate) {
             engine.invalidate(key);
         }
-        pending.enqueue(key, invalidate);
+        const target = store.get(key);
+        if (!target) {
+            return;
+        }
+        pending.enqueue(key, invalidate, target.installationId);
         startWork();
     }
 
@@ -230,7 +234,6 @@ export function register(
     function reconcileAll(): void {
         for (const target of store.all()) {
             if (
-                !target.closed &&
                 shouldReconcile(target) &&
                 !pollingTimers.has(target.key) &&
                 !settlingTimers.has(target.key) &&

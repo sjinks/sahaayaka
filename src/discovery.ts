@@ -27,6 +27,7 @@ interface InstallationSnapshot {
     installation: Installation;
     repositories: RepositorySnapshot[];
     retainedRepositoryIds: number[];
+    deferred?: boolean;
 }
 
 interface TargetVersion {
@@ -126,7 +127,9 @@ function discoveredTarget(
         (old.closed ||
             old.owner !== repository.owner.login ||
             old.repo !== repository.name ||
-            old.installationId !== installationId);
+            old.installationId !== installationId ||
+            old.headSha !== pull.head.sha ||
+            old.baseSha !== pull.base.sha);
     const now = Date.now();
     return {
         key: `${repository.id}:${pull.number}`,
@@ -135,11 +138,11 @@ function discoveredTarget(
         repositoryId: numericId(repository.id),
         installationId,
         pullNumber: pull.number,
-        headSha: old?.headSha ?? pull.head.sha,
-        baseSha: old?.baseSha ?? pull.base.sha,
-        // A tracked null means reconciliation found no valid test merge commit.
-        mergeSha: old === undefined ? pull.merge_commit_sha : old.mergeSha,
-        draft: old?.draft ?? pull.draft ?? false,
+        headSha: pull.head.sha,
+        baseSha: pull.base.sha,
+        // Preserve reconciliation's null merge only while the revision remains unchanged.
+        mergeSha: old === undefined || reset ? pull.merge_commit_sha : old.mergeSha,
+        draft: pull.draft ?? false,
         startedAt: reset ? now : (old?.startedAt ?? now),
         activityAt: reset ? now : (old?.activityAt ?? now),
         generation: (old?.generation ?? 0) + Number(reset),
@@ -148,6 +151,7 @@ function discoveredTarget(
         signature: reset ? null : (old?.signature ?? null),
         signatureCheckId: reset ? null : (old?.signatureCheckId ?? null),
         snapshotHash: reset ? null : (old?.snapshotHash ?? null),
+        ...(!reset && old ? { ciWaiting: old.ciWaiting, ciDeadline: old.ciDeadline } : {}),
         closed: false,
     };
 }
@@ -330,15 +334,33 @@ export class Discovery {
                 continue;
             }
 
-            snapshots.push(
+            const key = `discovery:${installation.id}`;
+            if (this.retry.dueAt(key, installation.id) > Date.now()) {
+                snapshots.push({ installation, repositories: [], retainedRepositoryIds: [], deferred: true });
+                continue;
+            }
+            try {
                 // eslint-disable-next-line no-await-in-loop
-                await this.fetchInstallation(
+                const snapshot = await this.fetchInstallation(
                     appOctokit,
                     installation,
                     activeTargets,
                     activeRepositoryIds.get(installation.id) ?? new Set(),
-                ),
-            );
+                );
+                snapshots.push(snapshot);
+                this.retry.success(key);
+            } catch (error) {
+                this.failureCount += 1;
+                this.retry.failure(key, error, installation.id);
+                snapshots.push({ installation, repositories: [], retainedRepositoryIds: [], deferred: true });
+                this.app.log.error(
+                    {
+                        installationId: installation.id,
+                        message: error instanceof Error ? error.message : 'Unknown discovery error',
+                    },
+                    'Installation discovery deferred',
+                );
+            }
         }
         return snapshots;
     }
@@ -457,6 +479,9 @@ export class Discovery {
         ) {
             return;
         }
+        if (snapshot.deferred) {
+            return;
+        }
         this.store.activateInstallation(id);
         const repositoryIds = new Set([
             ...snapshot.repositories.map(({ repository }) => numericId(repository.id)),
@@ -491,8 +516,19 @@ export class Discovery {
                 // flight. Its own reconciliation owns the newer revision.
                 continue;
             }
-            this.store.put(discoveredTarget(installationId, repository, pull, old));
-            this.enqueue(key);
+            const changed =
+                !old ||
+                old.closed ||
+                old.owner !== repository.owner.login ||
+                old.repo !== repository.name ||
+                old.installationId !== installationId ||
+                old.headSha !== pull.head.sha ||
+                old.baseSha !== pull.base.sha ||
+                old.draft !== (pull.draft ?? false);
+            if (changed) {
+                this.store.put(discoveredTarget(installationId, repository, pull, old));
+                this.enqueue(key);
+            }
         }
     }
 

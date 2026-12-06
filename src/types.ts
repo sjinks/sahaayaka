@@ -24,6 +24,8 @@ export interface Target extends Repository {
     signature: string | null;
     signatureCheckId?: number | null | undefined;
     snapshotHash: string | null;
+    ciWaiting?: boolean | undefined;
+    ciDeadline?: number | undefined;
     closed: boolean;
     closedChecksFinalized?: boolean | undefined;
 }

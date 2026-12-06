@@ -113,6 +113,9 @@ export class GitHub implements Gateway {
     }
 
     private async readPolicy(repository: Repository, ref?: string): Promise<PolicyOverrides> {
+        if (ref === undefined) {
+            return this.fetchPolicy(repository);
+        }
         return this.cache.getPolicy(repository, ref, () => this.fetchPolicy(repository, ref));
     }
 

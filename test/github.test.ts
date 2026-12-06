@@ -67,13 +67,17 @@ function workflow(id: number, number: number, conclusion: string, attempt = 1): 
     };
 }
 
-void test('policy cache shares owner defaults and caches missing repository policy by revision', async () => {
+void test('policy reads fresh owner defaults while caching missing repository policy by revision', async () => {
     const requests: Call[] = [];
+    let settleSeconds = 45;
     const github = new GitHub(
         client((call) => {
             requests.push(call);
             if (call.path.includes('/.github/contents/')) {
-                return { content: Buffer.from('{"settleSeconds":45}').toString('base64'), encoding: 'base64' };
+                return {
+                    content: Buffer.from(JSON.stringify({ settleSeconds })).toString('base64'),
+                    encoding: 'base64',
+                };
             }
             return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
         }),
@@ -81,12 +85,25 @@ void test('policy cache shares owner defaults and caches missing repository poli
     );
 
     assert.equal((await github.policy(target)).settleSeconds, 45);
-    assert.equal((await github.policy(target)).settleSeconds, 45);
-    assert.equal(requests.length, 2);
 
-    await github.policy({ ...target, baseSha: 'new-base' });
-    await github.policy({ ...target, repo: 'other' });
-    assert.equal(requests.length, 4);
+    settleSeconds = 60;
+    assert.equal((await github.policy(target)).settleSeconds, 60);
+    assert.equal((await github.policy({ ...target, baseSha: 'new-base' })).settleSeconds, 60);
+    assert.equal((await github.policy({ ...target, repo: 'other' })).settleSeconds, 60);
+
+    const ownerRequests = requests.filter((call) => call.path.includes('/.github/contents/'));
+    assert.equal(ownerRequests.length, 4);
+    assert.ok(ownerRequests.every((call) => !call.query.has('ref')));
+
+    const repositoryRequests = requests.filter((call) => !call.path.includes('/.github/contents/'));
+    assert.deepEqual(
+        repositoryRequests.map((call) => ({ path: call.path, ref: call.query.get('ref') })),
+        [
+            { path: '/repos/owner/repo/contents/.github%2Fsahaayaka.json', ref: 'base' },
+            { path: '/repos/owner/repo/contents/.github%2Fsahaayaka.json', ref: 'new-base' },
+            { path: '/repos/owner/other/contents/.github%2Fsahaayaka.json', ref: 'base' },
+        ],
+    );
 });
 
 void test('newer workflow failure wins over a slower older success, independent of response ordering', async () => {
