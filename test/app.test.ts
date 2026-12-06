@@ -49,7 +49,15 @@ async function exerciseApp(t: TestContext, scenario: 'lifecycle' | 'timeout' | '
         }
         if (call.path === '/repos/owner/repo/pulls') {
             return pullState === 'open'
-                ? [{ number: 2, head: { sha: 'head' }, base: { sha: 'base' }, merge_commit_sha: null, draft: false }]
+                ? [
+                      {
+                          number: 2,
+                          head: { sha: 'head' },
+                          base: { sha: 'base', ref: 'main' },
+                          merge_commit_sha: null,
+                          draft: false,
+                      },
+                  ]
                 : [];
         }
         return undefined;
@@ -386,6 +394,18 @@ async function exerciseApp(t: TestContext, scenario: 'lifecycle' | 'timeout' | '
     assert.equal(calls.length, callsAfterRateLimit);
     assert.equal(runtime.status().queue.deferred, 1);
     assert.ok([...scheduled.values()].some((timer) => timer.at === retryDeadline));
+
+    const cooledTarget = store.get('1:2');
+    assert.ok(cooledTarget);
+    store.put({ ...cooledTarget, key: '1:3', pullNumber: 3, headSha: 'other-head' });
+    await receive('workflow_run', 'completed', { workflow_run: { head_sha: 'other-head' } });
+    assert.equal(
+        calls.length,
+        callsAfterRateLimit,
+        'a fresh webhook entry must respect another target’s installation cooldown',
+    );
+    assert.equal(runtime.status().queue.deferred, 2);
+    store.put({ ...cooledTarget, key: '1:3', pullNumber: 3, closed: true, closedChecksFinalized: true });
 
     t.mock.timers.setTime(Date.now() + 9_999);
     fireDueTimers();

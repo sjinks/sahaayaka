@@ -381,7 +381,7 @@ export function register(
                             enqueue(target.key, true);
                         } else {
                             engine.invalidateSnapshot(target.key);
-                            pending.enqueue(target.key, true);
+                            pending.enqueue(target.key, true, target.installationId);
                             startWork();
                         }
                     }

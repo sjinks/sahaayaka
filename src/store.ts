@@ -25,6 +25,7 @@ const targetSchema = z.object({
     snapshotHash: z.string().nullable(),
     ciWaiting: z.boolean().optional(),
     ciDeadline: z.number().optional(),
+    pendingChecks: z.array(z.string()).optional(),
     closed: z.boolean(),
     closedChecksFinalized: z.boolean().optional(),
 });

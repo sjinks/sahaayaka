@@ -13,7 +13,7 @@ type AccessibleRepository = Awaited<
 interface OpenPull {
     number: number;
     head: { sha: string };
-    base: { sha: string };
+    base: { sha: string; ref: string };
     merge_commit_sha: string | null;
     draft?: boolean;
 }
@@ -130,6 +130,7 @@ function discoveredTarget(
             old.installationId !== installationId ||
             old.headSha !== pull.head.sha ||
             old.baseSha !== pull.base.sha);
+    const draftChanged = old !== undefined && old.draft !== (pull.draft ?? false);
     const now = Date.now();
     return {
         key: `${repository.id}:${pull.number}`,
@@ -145,13 +146,15 @@ function discoveredTarget(
         draft: pull.draft ?? false,
         startedAt: reset ? now : (old?.startedAt ?? now),
         activityAt: reset ? now : (old?.activityAt ?? now),
-        generation: (old?.generation ?? 0) + Number(reset),
+        generation: (old?.generation ?? 0) + Number(reset || draftChanged),
         checkId: reset ? null : (old?.checkId ?? null),
         reviewId: old?.reviewId ?? null,
         signature: reset ? null : (old?.signature ?? null),
         signatureCheckId: reset ? null : (old?.signatureCheckId ?? null),
         snapshotHash: reset ? null : (old?.snapshotHash ?? null),
-        ...(!reset && old ? { ciWaiting: old.ciWaiting, ciDeadline: old.ciDeadline } : {}),
+        ...(!reset && old
+            ? { ciWaiting: old.ciWaiting, ciDeadline: old.ciDeadline, pendingChecks: old.pendingChecks }
+            : {}),
         closed: false,
     };
 }
@@ -159,6 +162,7 @@ function discoveredTarget(
 export class Discovery {
     private readonly timer: ReturnType<typeof setInterval>;
     private retryTimer: ReturnType<typeof setTimeout> | undefined;
+    private installationRetryTimer: ReturnType<typeof setTimeout> | undefined;
     private running: Promise<void> | undefined;
     private requested = false;
     private eventReadyAt = 0;
@@ -217,6 +221,9 @@ export class Discovery {
         clearInterval(this.timer);
         if (this.retryTimer) {
             clearTimeout(this.retryTimer);
+        }
+        if (this.installationRetryTimer) {
+            clearTimeout(this.installationRetryTimer);
         }
         await this.drain();
     }
@@ -362,6 +369,23 @@ export class Discovery {
                 );
             }
         }
+        if (this.installationRetryTimer) {
+            clearTimeout(this.installationRetryTimer);
+            this.installationRetryTimer = undefined;
+        }
+        const deadlines = snapshots
+            .filter((snapshot) => snapshot.deferred)
+            .map((snapshot) => this.retry.dueAt(`discovery:${snapshot.installation.id}`, snapshot.installation.id));
+        if (!this.stopping && deadlines.length > 0) {
+            this.installationRetryTimer = setTimeout(
+                () => {
+                    this.installationRetryTimer = undefined;
+                    this.request();
+                },
+                Math.min(2_147_483_647, Math.max(0, Math.min(...deadlines) - Date.now())),
+            );
+            this.installationRetryTimer.unref();
+        }
         return snapshots;
     }
 
@@ -442,6 +466,21 @@ export class Discovery {
             if (data.state === 'open') {
                 pulls.push(data);
             }
+        }
+        const baseTips = new Map<string, string>();
+        for (const pull of pulls) {
+            let sha = baseTips.get(pull.base.ref);
+            if (sha === undefined) {
+                // eslint-disable-next-line no-await-in-loop
+                const { data } = await octokit.rest.repos.getBranch({
+                    owner: repository.owner.login,
+                    repo: repository.name,
+                    branch: pull.base.ref,
+                });
+                sha = data.commit.sha;
+                baseTips.set(pull.base.ref, sha);
+            }
+            pull.base = { ...pull.base, sha };
         }
         return { repository, pulls };
     }

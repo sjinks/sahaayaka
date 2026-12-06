@@ -164,6 +164,7 @@ void test('newer workflow failure wins over a slower older success, independent 
 });
 
 void test('an in-progress rerun blocks even when latest jobs still contain old successes', async () => {
+    let attempt = 2;
     const github = new GitHub(
         client((call) => {
             if (call.path.endsWith('/files')) {
@@ -172,7 +173,9 @@ void test('an in-progress rerun blocks even when latest jobs still contain old s
             if (call.path.endsWith('/actions/runs')) {
                 return {
                     total_count: 1,
-                    workflow_runs: [{ ...workflow(20, 2, 'success', 2), status: 'in_progress', conclusion: null }],
+                    workflow_runs: [
+                        { ...workflow(20, 2, 'success', attempt), status: 'in_progress', conclusion: null },
+                    ],
                 };
             }
             if (call.path.endsWith('/jobs')) {
@@ -193,6 +196,17 @@ void test('an in-progress rerun blocks even when latest jobs still contain old s
     );
     const snapshot = await github.snapshot(target, pull);
     assert.equal(evaluate(snapshot, policySchema.parse({}), 0, 0, 60000).state, 'pending');
+    assert.equal(snapshot.checks.find((check) => check.name === 'Workflow: CI')?.attempt, '20:2');
+    assert.equal(snapshot.checks.find((check) => check.name === 'test')?.attempt, '200');
+    assert.deepEqual((await github.snapshot(target, pull)).checks, snapshot.checks);
+
+    attempt = 3;
+    const rerun = await github.snapshot(target, pull);
+    assert.equal(rerun.checks.find((check) => check.name === 'Workflow: CI')?.attempt, '20:3');
+    assert.deepEqual(
+        rerun.checks.map((check) => check.key),
+        snapshot.checks.map((check) => check.key),
+    );
 });
 
 void test('external check and status selection ignores older completions and the app itself', async () => {
@@ -228,6 +242,10 @@ void test('external check and status selection ignores older completions and the
     assert.deepEqual(
         snapshot.checks.map((check) => check.conclusion),
         ['failure', 'failure'],
+    );
+    assert.deepEqual(
+        snapshot.checks.map((check) => check.attempt),
+        ['20', '20'],
     );
 });
 

@@ -26,11 +26,13 @@ export interface Target extends Repository {
     snapshotHash: string | null;
     ciWaiting?: boolean | undefined;
     ciDeadline?: number | undefined;
+    pendingChecks?: string[] | undefined;
     closed: boolean;
     closedChecksFinalized?: boolean | undefined;
 }
 
 export interface Check {
+    attempt?: string;
     key: string;
     name: string;
     appId: number | null;

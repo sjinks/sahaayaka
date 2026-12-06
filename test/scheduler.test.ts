@@ -164,6 +164,70 @@ void test('lifecycle bursts coalesce and discovery observes reconciliation coold
     assert.equal(requests, 3);
 });
 
+void test('deferred installations retry at the earliest deadline without blocking healthy scans', async (t) => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 0 });
+    const directory = mkdtempSync(join(tmpdir(), 'sahaayaka-installation-retry-'));
+    const store = new Store(join(directory, 'state.sqlite'));
+    const retry = new RetryPolicy();
+    const attempts: number[] = [];
+    const failures = new Set([1, 2]);
+    const app = {
+        auth: (id?: number) =>
+            Promise.resolve({
+                rest: {
+                    apps: {
+                        listInstallations: () => Promise.resolve({ data: [{ id: 1 }, { id: 2 }, { id: 3 }] }),
+                        listReposAccessibleToInstallation: () => {
+                            attempts.push(id ?? 0);
+                            if (failures.delete(id ?? 0)) {
+                                return Promise.reject(
+                                    Object.assign(new Error('temporary failure'), {
+                                        status: 429,
+                                        response: { headers: { 'retry-after': id === 1 ? '1' : '2' } },
+                                    }),
+                                );
+                            }
+                            return Promise.resolve({ data: { total_count: 0, repositories: [] } });
+                        },
+                    },
+                },
+                paginate: async (method: () => Promise<{ data: unknown }>) => (await method()).data,
+            }),
+        log: { error: () => undefined },
+    } as unknown as Probot;
+    const discovery = new Discovery(
+        app,
+        store,
+        () => true,
+        () => undefined,
+        300_000,
+        retry,
+    );
+    t.after(async () => {
+        await discovery.stop();
+        store.close();
+        rmSync(directory, { recursive: true, force: true });
+    });
+    await discovery.drain();
+    assert.deepEqual(attempts, [1, 2, 3]);
+    assert.deepEqual(store.activeInstallationIds(), [3]);
+    t.mock.timers.tick(999);
+    await discovery.drain();
+    assert.deepEqual(attempts, [1, 2, 3]);
+    t.mock.timers.tick(1);
+    await discovery.drain();
+    assert.deepEqual(attempts, [1, 2, 3, 1, 3]);
+    assert.equal(store.installationDenied(1), false);
+    t.mock.timers.tick(1_000);
+    await discovery.drain();
+    assert.deepEqual(attempts, [1, 2, 3, 1, 3, 1, 2, 3]);
+    assert.deepEqual(store.activeInstallationIds(), [1, 2, 3]);
+    await discovery.stop();
+    const completed = attempts.length;
+    t.mock.timers.tick(300_000);
+    assert.equal(attempts.length, completed);
+});
+
 void test('a rate-limited reconciliation preserves the original error and makes no failure writes', async (t) => {
     const directory = mkdtempSync(join(tmpdir(), 'sahaayaka-rate-limit-'));
     const store = new Store(join(directory, 'state.sqlite'));
