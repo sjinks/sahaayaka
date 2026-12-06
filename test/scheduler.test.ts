@@ -24,6 +24,7 @@ void test('webhooks precede background work and promote a queued key once', () =
         queue.stats(() => 0),
         {
             webhook: 1,
+            deadline: 0,
             background: 0,
             oldestEnqueuedAt: 10,
             deferred: 0,

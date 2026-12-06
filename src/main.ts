@@ -41,7 +41,15 @@ const health = new Health(
 
 const middleware = await createNodeMiddleware(
     (app, options) => {
-        runtime = register(app, store, settings.appId, settings.interval, settings.repositories);
+        runtime = register(
+            app,
+            store,
+            settings.appId,
+            settings.interval,
+            settings.repositories,
+            undefined,
+            settings.concurrency,
+        );
         options.addHandler((request: IncomingMessage, response: ServerResponse) => health.handle(request, response));
     },
     { probot, webhooksPath: probot.webhookPath },
