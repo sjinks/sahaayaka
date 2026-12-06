@@ -233,6 +233,102 @@ void test('fresh pending CI after success restarts timeout but duplicate snapsho
     assert.equal(store.get('1:2')?.startedAt, 100_000);
 });
 
+for (const change of ['different-check', 'new-attempt', 'status-only', 'unrelated-completion'] as const) {
+    void test(`timed-out CI distinguishes ${change} from duplicate pending work`, async (t) => {
+        const { store } = fixture(t);
+        let now = 0;
+        const engine = new Engine(store, () => now);
+        const fake = fakeGateway();
+        fake.setPolicy({ timeoutSeconds: 60 });
+        const running = {
+            key: 'head:build',
+            attempt: '100:1',
+            name: 'build',
+            appId: 1,
+            status: 'queued',
+            conclusion: null,
+            url: '',
+        };
+        fake.setSnapshot({ checks: [running], files: ['src/index.ts'] });
+        await engine.reconcile('1:2', fake.gateway);
+        now = 60_000;
+        assert.equal(await engine.reconcile('1:2', fake.gateway), undefined);
+        assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'failure');
+
+        now = 100_000;
+        const next = { ...running };
+        if (change === 'different-check') {
+            next.key = 'head:test';
+            next.name = 'test';
+        } else if (change === 'new-attempt') {
+            next.attempt = '100:2';
+        } else if (change === 'status-only') {
+            next.status = 'in_progress';
+        }
+        const checks: Snapshot['checks'] = [next];
+        if (change === 'unrelated-completion') {
+            checks.push({ ...running, key: 'head:lint', status: 'completed', conclusion: 'success' });
+        }
+        fake.setSnapshot({ checks, files: ['src/index.ts'] });
+        const fresh = change === 'different-check' || change === 'new-attempt';
+        assert.equal(await engine.reconcile('1:2', fake.gateway), fresh ? 160_000 : undefined);
+        assert.equal(store.get('1:2')?.startedAt, fresh ? 100_000 : 0);
+        assert.equal(
+            (JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state,
+            fresh ? 'pending' : 'failure',
+        );
+
+        now = 120_000;
+        engine.invalidateSnapshot('1:2');
+        assert.equal(await engine.reconcile('1:2', fake.gateway), fresh ? 160_000 : undefined);
+        assert.equal(store.get('1:2')?.startedAt, fresh ? 100_000 : 0);
+    });
+}
+
+void test('policy-induced pending CI restarts timeout without changing the checks snapshot', async (t) => {
+    const { store } = fixture(t);
+    let now = 0;
+    const engine = new Engine(store, () => now);
+    const fake = fakeGateway();
+    fake.setPolicy({ timeoutSeconds: 60 });
+    await engine.reconcile('1:2', fake.gateway);
+    now = 10_000;
+    await engine.reconcile('1:2', fake.gateway);
+    assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'success');
+    const hash = store.get('1:2')?.snapshotHash;
+
+    now = 100_000;
+    fake.setPolicy({ timeoutSeconds: 60, requiredChecks: [{ name: 'new-required' }] });
+    assert.equal(await engine.reconcile('1:2', fake.gateway), 160_000);
+    assert.equal(store.get('1:2')?.snapshotHash, hash);
+    assert.equal(store.get('1:2')?.startedAt, 100_000);
+    assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'pending');
+    now = 120_000;
+    assert.equal(await engine.reconcile('1:2', fake.gateway), 160_000);
+});
+
+void test('pending evaluation returns an elapsed deadline when the final PR read crosses the timeout', async (t) => {
+    const { store } = fixture(t);
+    let now = 59_999;
+    const engine = new Engine(store, () => now);
+    const fake = fakeGateway();
+    fake.setPolicy({ timeoutSeconds: 60, requiredChecks: [{ name: 'missing' }] });
+    // Model API latency after evaluation, not a different policy or snapshot.
+    const readPull = fake.gateway.pull.bind(fake.gateway);
+    let pullReads = 0;
+    t.mock.method(fake.gateway, 'pull', (...args: Parameters<Gateway['pull']>) => {
+        pullReads += 1;
+        if (pullReads === 2) {
+            now = 60_001;
+        }
+        return readPull(...args);
+    });
+    assert.equal(await engine.reconcile('1:2', fake.gateway), 60_000);
+    assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'pending');
+    assert.equal(await engine.reconcile('1:2', fake.gateway), undefined);
+    assert.equal((JSON.parse(store.get('1:2')?.signature ?? 'null') as Outcome).state, 'failure');
+});
+
 void test('unchanged CI notifications preserve settling and do not republish', async (t) => {
     const { store } = fixture(t);
     let now = 1_000;

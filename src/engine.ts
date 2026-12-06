@@ -83,11 +83,23 @@ export class Engine {
                 .update(JSON.stringify(snapshot.checks.toSorted((a, b) => a.key.localeCompare(b.key))))
                 .digest('hex');
             const waiting = hasPendingCI(snapshot, policy);
+            const pendingChecks = snapshot.checks
+                .filter((check) => check.status !== 'completed')
+                .map((check) => JSON.stringify([check.key, check.attempt ?? null]));
+            const previousPending = target.pendingChecks;
+            const newlyPending = pendingChecks.some((check) => !previousPending?.includes(check));
+            const terminal = target.signature !== null && !target.signature.includes('"state":"pending"');
+            // Legacy rows have no pending identities; establish a baseline rather
+            // than restarting an already timed-out run merely because we upgraded.
+            if (
+                waiting &&
+                terminal &&
+                (target.ciWaiting !== true || (target.pendingChecks !== undefined && newlyPending))
+            ) {
+                target.startedAt = this.now();
+            }
+            target.pendingChecks = pendingChecks;
             if (hash !== target.snapshotHash) {
-                const terminal = target.signature !== null && !target.signature.includes('"state":"pending"');
-                if (waiting && target.ciWaiting !== true && terminal) {
-                    target.startedAt = this.now();
-                }
                 target.snapshotHash = hash;
                 target.activityAt = this.now();
             }
@@ -123,7 +135,12 @@ export class Engine {
                 // eslint-disable-next-line consistent-return
                 return target.activityAt + policy.settleSeconds * 1000;
             }
-            if (this.current(target) && waiting && target.ciDeadline !== undefined && target.ciDeadline > this.now()) {
+            if (
+                this.current(target) &&
+                waiting &&
+                target.ciDeadline !== undefined &&
+                (outcome.state === 'pending' || target.ciDeadline > this.now())
+            ) {
                 // eslint-disable-next-line consistent-return
                 return target.ciDeadline;
             }
@@ -189,6 +206,7 @@ export class Engine {
                 snapshotHash: null,
                 ciWaiting: undefined,
                 ciDeadline: undefined,
+                pendingChecks: undefined,
             };
             this.store.put(target);
         }

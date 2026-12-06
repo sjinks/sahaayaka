@@ -200,6 +200,7 @@ export class GitHub implements Gateway {
             const appId = allChecks.find((check) => check.check_suite?.id === run.check_suite_id)?.app?.id ?? null;
             checks.push({
                 key: `workflow:${key}`,
+                attempt: `${run.id}:${run.run_attempt ?? 1}`,
                 name: `Workflow: ${run.name ?? run.path}`,
                 appId,
                 status: run.status ?? 'queued',
@@ -218,6 +219,7 @@ export class GitHub implements Gateway {
             for (const job of jobs) {
                 checks.push({
                     key: `job:${key}:${job.name}`,
+                    attempt: String(job.id),
                     name: job.name,
                     appId,
                     status: job.status,
@@ -402,6 +404,7 @@ export class GitHub implements Gateway {
         for (const [key, check] of latestChecks) {
             checks.push({
                 key: `${ref}:check:${key}`,
+                attempt: String(check.id),
                 name: check.name,
                 appId: check.app?.id ?? null,
                 status: check.status,
@@ -436,6 +439,7 @@ export class GitHub implements Gateway {
             }
             checks.push({
                 key: `${ref}:status:${context}`,
+                attempt: String(status.id),
                 name: context,
                 appId: null,
                 status: status.state === 'pending' ? 'in_progress' : 'completed',

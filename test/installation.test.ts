@@ -19,7 +19,7 @@ interface MockRepository {
 interface MockPull {
     number: number;
     head: { sha: string };
-    base: { sha: string };
+    base: { sha: string; ref: string };
     merge_commit_sha: null;
     draft: boolean;
 }
@@ -29,7 +29,13 @@ function repository(id: number, name: string): MockRepository {
 }
 
 function pull(number: number): MockPull {
-    return { number, head: { sha: `head-${number}` }, base: { sha: 'base' }, merge_commit_sha: null, draft: false };
+    return {
+        number,
+        head: { sha: `head-${number}` },
+        base: { sha: 'base', ref: 'main' },
+        merge_commit_sha: null,
+        draft: false,
+    };
 }
 
 function advanceDiscoveryRetry(t: TestContext, discovery: Discovery): void {
@@ -74,7 +80,7 @@ for (const revision of ['head', 'base', 'draft', 'ready', 'unchanged'] as const)
         const discoveredPull = {
             number: 10,
             head: { sha: revision === 'head' ? 'new-head' : 'old-head' },
-            base: { sha: revision === 'base' ? 'new-base' : 'old-base' },
+            base: { sha: revision === 'base' ? 'new-base' : 'old-base', ref: 'main' },
             merge_commit_sha: 'discovered-merge',
             draft: revision === 'draft',
         };
@@ -86,6 +92,7 @@ for (const revision of ['head', 'base', 'draft', 'ready', 'unchanged'] as const)
                     listReposAccessibleToInstallation: () =>
                         Promise.resolve({ data: { total_count: 1, repositories: [repository(1, 'allowed')] } }),
                 },
+                repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: discoveredPull.base.sha } } }) },
                 pulls: {
                     list: () => Promise.resolve({ data: [discoveredPull] }),
                 },
@@ -110,9 +117,22 @@ for (const revision of ['head', 'base', 'draft', 'ready', 'unchanged'] as const)
             assert.deepEqual(store.get('1:10'), previous);
             assert.deepEqual(queued, []);
         } else if (revision === 'draft' || revision === 'ready') {
-            assert.deepEqual(store.get('1:10'), {
+            const transitioned = store.get('1:10');
+            assert.ok(transitioned);
+            assert.notEqual(
+                transitioned.generation,
+                previous.generation,
+                'invalidate reconciliation captured before the draft transition',
+            );
+            assert.equal(transitioned.startedAt, 1_000);
+            assert.equal(transitioned.activityAt, 2_000);
+            assert.equal(transitioned.ciWaiting, true);
+            assert.equal(transitioned.ciDeadline, 61_000);
+            assert.equal(transitioned.signature, 'published-success');
+            assert.deepEqual(transitioned, {
                 ...previous,
                 draft: revision === 'draft',
+                generation: 8,
             });
             assert.deepEqual(queued, ['1:10']);
 
@@ -191,6 +211,7 @@ void test('discovery backfills open PRs, deduplicates scans, and honors the allo
                             });
                         },
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                     pulls: {
                         list: ({ repo }: { repo: string }) => {
                             calls.push(`pulls:${repo}`);
@@ -340,6 +361,7 @@ void test('suspension, deletion, and failed installation enumeration preserve co
                         listReposAccessibleToInstallation: () =>
                             Promise.resolve({ data: { total_count: 1, repositories: [repository(1, repoName)] } }),
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                     pulls: { list: () => Promise.resolve({ data: [pull(10)] }) },
                 },
                 paginate: async (method: () => Promise<{ data: unknown }>) => {
@@ -401,6 +423,7 @@ void test('suspension, deletion, and failed installation enumeration preserve co
 void test('discovery preserves a cleared merge SHA when GitHub still lists the stale commit', async (t) => {
     const directory = mkdtempSync(join(tmpdir(), 'sahaayaka-stale-merge-'));
     const store = new Store(join(directory, 'state.sqlite'));
+    let baseTip = 'base';
     // Fake GitHub's listing while using real discovery and persisted state.
     const app = {
         auth: () =>
@@ -411,6 +434,7 @@ void test('discovery preserves a cleared merge SHA when GitHub still lists the s
                         listReposAccessibleToInstallation: () =>
                             Promise.resolve({ data: { total_count: 1, repositories: [repository(1, 'allowed')] } }),
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: baseTip } } }) },
                     pulls: {
                         list: () => Promise.resolve({ data: [{ ...pull(10), merge_commit_sha: 'stale-merge' }] }),
                     },
@@ -436,11 +460,16 @@ void test('discovery preserves a cleared merge SHA when GitHub still lists the s
     assert.ok(discovered);
     assert.equal(discovered.mergeSha, 'stale-merge');
 
-    // Reconciliation has verified that the merge commit uses the old base.
-    store.put({ ...discovered, mergeSha: null });
+    // Reconciliation uses the current base tip even while listings retain the old SHA.
+    baseTip = 'advanced-base';
+    const reconciled = { ...discovered, baseSha: baseTip, mergeSha: null, startedAt: 1_000, ciDeadline: 61_000 };
+    store.put(reconciled);
     discovery.request();
     await discovery.drain();
-    assert.equal(store.get('1:10')?.mergeSha, null);
+    assert.deepEqual(store.get('1:10'), reconciled);
+    discovery.request();
+    await discovery.drain();
+    assert.deepEqual(store.get('1:10'), reconciled);
 });
 
 void test('a delayed scan cannot apply after a newer lifecycle request', async (t) => {
@@ -467,6 +496,7 @@ void test('a delayed scan cannot apply after a newer lifecycle request', async (
                         listReposAccessibleToInstallation: () =>
                             Promise.resolve({ data: { total_count: 1, repositories: [repository(1, 'allowed')] } }),
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                     pulls: { list: () => Promise.resolve({ data: [pull(10)] }) },
                 },
                 paginate: async (method: () => Promise<{ data: unknown }>) => {
@@ -529,6 +559,7 @@ void test('a scan cannot retire installation or repository identities created af
                                 : Promise.resolve({ data });
                         },
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                     pulls: { list: () => Promise.resolve({ data: [pull(10)] }) },
                 },
                 paginate: async (method: () => Promise<{ data: unknown }>) => {
@@ -688,6 +719,7 @@ void test('an omitted active installation requires a detail response before reti
                         listReposAccessibleToInstallation: () =>
                             Promise.resolve({ data: { total_count: 1, repositories: [repository(1, 'allowed')] } }),
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                     pulls: { list: () => Promise.resolve({ data: [pull(10)] }) },
                 },
                 paginate: async (method: () => Promise<{ data: unknown }>) => {
@@ -748,6 +780,7 @@ void test('an omitted active PR requires a detail response before retirement', a
                         listReposAccessibleToInstallation: () =>
                             Promise.resolve({ data: { total_count: 1, repositories: [repository(1, 'allowed')] } }),
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                     pulls: {
                         list: () => Promise.resolve({ data: listed ? [pull(10)] : [] }),
                         get: () => {
@@ -829,6 +862,7 @@ void test('an omitted active repository requires scoped access confirmation befo
                                 : Promise.reject(Object.assign(new Error('access denied'), { status: tokenStatus }));
                         },
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                     pulls: { list: () => Promise.resolve({ data: [pull(10)] }) },
                 },
                 paginate: async (method: () => Promise<{ data: unknown }>) => {
@@ -897,6 +931,7 @@ for (const scope of ['repository', 'installation'] as const) {
                                       );
                             },
                         },
+                        repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                         pulls: { list: () => Promise.resolve({ data: [pull(10)] }) },
                     },
                     paginate: async (method: () => Promise<{ data: unknown }>) => {
@@ -973,6 +1008,7 @@ void test('an omitted installation with no open PRs is checked before access ret
                         listReposAccessibleToInstallation: () =>
                             Promise.resolve({ data: { total_count: 1, repositories: [repository(1, 'allowed')] } }),
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                     pulls: { list: () => Promise.resolve({ data: [] }) },
                 },
                 paginate: async (method: () => Promise<{ data: unknown }>) => {
@@ -1088,6 +1124,7 @@ void test('an omitted repository with no open PRs is checked before access retir
                                 : Promise.reject(Object.assign(new Error('access denied'), { status: tokenStatus }));
                         },
                     },
+                    repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
                     pulls: { list: () => Promise.resolve({ data: [] }) },
                 },
                 paginate: async (method: () => Promise<{ data: unknown }>) => {
