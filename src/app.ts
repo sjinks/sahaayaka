@@ -57,12 +57,13 @@ export function register(
         return retry.dueAt(key, installationId);
     }
 
-    function scheduleSettling(key: string, settleAt: number, installationId: number): void {
+    function scheduleSettling(key: string, settleAt: number): void {
         const timer = timers.setTimeout(
             () => {
                 settlingTimers.delete(key);
-                if (!stopping) {
-                    pending.enqueue(key, false, installationId);
+                const current = store.get(key);
+                if (!stopping && current) {
+                    pending.enqueue(key, false, current.installationId);
                     // eslint-disable-next-line @typescript-eslint/no-use-before-define
                     startWork();
                 }
@@ -121,7 +122,7 @@ export function register(
             const settleAt = await engine.reconcile(key, github);
             if (!stopping) {
                 if (settleAt !== undefined) {
-                    scheduleSettling(key, settleAt, target.installationId);
+                    scheduleSettling(key, settleAt);
                 }
                 schedulePolling(key);
             }
