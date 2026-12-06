@@ -23,7 +23,11 @@ interface RemoteCheck {
     conclusion: string | null;
 }
 
-async function exerciseApp(t: TestContext, scenario: 'lifecycle' | 'timeout' | 'closed-startup'): Promise<void> {
+async function exerciseApp(
+    t: TestContext,
+    scenario: 'lifecycle' | 'timeout' | 'closed-startup' | 'settling-installation-change',
+): Promise<void> {
+    const transferring = scenario === 'settling-installation-change';
     t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 0 });
     const dir = mkdtempSync(join(tmpdir(), 'sahaayaka-app-test-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -39,6 +43,12 @@ async function exerciseApp(t: TestContext, scenario: 'lifecycle' | 'timeout' | '
     let pauseNextPull: (() => Promise<void>) | undefined;
     const readDiscovery = (call: Call): unknown => {
         if (call.path === '/app/installations') {
+            if (transferring) {
+                return [
+                    { id: 3, suspended_at: null },
+                    { id: 4, suspended_at: null },
+                ];
+            }
             return [{ id: 3, suspended_at: null }];
         }
         if (call.path === '/installation/repositories') {
@@ -189,6 +199,23 @@ async function exerciseApp(t: TestContext, scenario: 'lifecycle' | 'timeout' | '
         logLevel: 'silent',
     });
     await app.ready();
+    let limitNewInstallation = transferring;
+    if (transferring) {
+        status = 'success';
+        const auth = app.auth.bind(app);
+        // Fail only the new installation's authentication boundary during discovery.
+        t.mock.method(app, 'auth', (id?: number) => {
+            if (id === 4 && limitNewInstallation) {
+                return Promise.reject(
+                    Object.assign(new Error('installation rate limited'), {
+                        status: 429,
+                        response: { headers: { 'retry-after': '30' } },
+                    }),
+                );
+            }
+            return auth(id);
+        });
+    }
     const scheduled = new Map<NodeJS.Timeout, { callback: () => void; at: number }>();
     const timers = {
         setTimeout(callback: () => void, delay = 0): NodeJS.Timeout {
@@ -295,6 +322,42 @@ async function exerciseApp(t: TestContext, scenario: 'lifecycle' | 'timeout' | '
         fireDueTimers();
         await runtime.drain();
         assert.equal(calls.length, requests, 'startup cleanup must not restart closed-PR polling');
+        return;
+    }
+
+    if (transferring) {
+        await runtime.drain();
+        assert.equal(newestCheck().status, 'in_progress');
+        assert.ok([...scheduled.values()].some((timer) => timer.at === 10_000));
+        const target = store.get('1:2');
+        assert.ok(target);
+        store.put({ ...target, installationId: 4, generation: target.generation + 1 });
+        limitNewInstallation = false;
+        const requests = calls.length;
+        await receive('workflow_run', 'completed', {
+            installation: { id: 4 },
+            workflow_run: { head_sha: 'head' },
+        });
+        assert.equal(calls.length, requests);
+        assert.equal(runtime.status().queue.deferred, 1);
+
+        t.mock.timers.setTime(10_000);
+        fireDueTimers();
+        await runtime.drain();
+        assert.equal(calls.length, requests, 'the settling timer must not bypass the new installation cooldown');
+        assert.equal(runtime.status().queue.deferred, 1);
+        assert.equal(newestCheck().status, 'in_progress');
+        t.mock.timers.setTime(29_999);
+        fireDueTimers();
+        await runtime.drain();
+        assert.equal(calls.length, requests);
+        t.mock.timers.setTime(30_000);
+        fireDueTimers();
+        await runtime.drain();
+        assert.ok(calls.slice(requests).some((call) => call.path.endsWith('/pulls/2')));
+        assert.equal(newestCheck().conclusion, 'success');
+        assert.equal(store.get('1:2')?.installationId, 4);
+        assert.deepEqual(unexpected, []);
         return;
     }
 
@@ -542,6 +605,10 @@ void test('app reconciles webhook lifecycle and polling without duplicate public
 
 void test('startup finalizes accessible closed PR checks without polling them', async (t) => {
     await exerciseApp(t, 'closed-startup');
+});
+
+void test('settling timers retain the current installation cooldown after a target moves', async (t) => {
+    await exerciseApp(t, 'settling-installation-change');
 });
 
 void test('CI timeout failures continue polling pending checks every two minutes', async (t) => {
