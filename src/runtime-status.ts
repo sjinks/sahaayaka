@@ -11,8 +11,10 @@ export interface RuntimeStatus {
     };
     queue: {
         webhook: number;
+        deadline: number;
         background: number;
         running: boolean;
+        active: number;
         oldestEnqueuedAt: number | null;
         deferred: number;
     };

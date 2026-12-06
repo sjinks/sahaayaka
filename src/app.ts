@@ -4,7 +4,7 @@ import { Discovery } from './discovery.js';
 import { GitHub } from './github.js';
 import { Store } from './store.js';
 import { RetryPolicy, quotaRemaining } from './retry.js';
-import { WorkQueue } from './work-queue.js';
+import { type QueueEntry, WorkQueue } from './work-queue.js';
 import type { RuntimeStatus } from './runtime-status.js';
 import type { Target } from './types.js';
 
@@ -21,9 +21,13 @@ export function register(
     interval = 30000,
     repositories?: ReadonlySet<string>,
     timers: Pick<typeof globalThis, 'setTimeout' | 'clearTimeout'> = globalThis,
+    concurrency = 4,
 ): Runtime {
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16) {
+        throw new Error('Reconciliation concurrency must be an integer between 1 and 16.');
+    }
     const engine = new Engine(store);
-    const clients = new Map<number, GitHub>();
+    const clients = new Map<number, Promise<GitHub>>();
     const retry = new RetryPolicy();
     const pending = new WorkQueue();
     const settlingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -36,7 +40,7 @@ export function register(
         lastFailureAt: null,
         lastDurationMs: null,
     };
-    let running: Promise<void> | undefined;
+    const running = new Map<string, Promise<void>>();
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let stopping = false;
     let ready = false;
@@ -63,7 +67,7 @@ export function register(
                 settlingTimers.delete(key);
                 const current = store.get(key);
                 if (!stopping && current) {
-                    pending.enqueue(key, false, current.installationId);
+                    pending.enqueue(key, false, current.installationId, settleAt);
                     // eslint-disable-next-line @typescript-eslint/no-use-before-define
                     startWork();
                 }
@@ -92,7 +96,33 @@ export function register(
         pollingTimers.set(key, timer);
     }
 
-    async function reconcileEntry(entry: NonNullable<ReturnType<WorkQueue['takeDue']>>): Promise<void> {
+    function queueReason(entry: QueueEntry): string {
+        if (entry.deadlineAt !== undefined && entry.deadlineAt <= Date.now()) {
+            return 'deadline';
+        }
+        return entry.webhook ? 'webhook' : 'background';
+    }
+
+    function githubFor(installationId: number): Promise<GitHub> {
+        const cached = clients.get(installationId);
+        if (cached) {
+            return cached;
+        }
+        const loading = app.auth(installationId).then((octokit) => new GitHub(octokit, appId));
+        clients.set(installationId, loading);
+        // Share in-flight authentication, but do not cache a rejected client.
+        void loading.catch(() => {
+            if (clients.get(installationId) === loading) {
+                clients.delete(installationId);
+            }
+        });
+        return loading;
+    }
+
+    async function reconcileEntry(entry: QueueEntry): Promise<void> {
+        if (stopping) {
+            return;
+        }
         const { key } = entry;
         const pollingTimer = pollingTimers.get(key);
         if (pollingTimer) {
@@ -112,13 +142,9 @@ export function register(
         }
         const attemptAt = Date.now();
         try {
-            // All writes go through this one worker, including polling and
-            // webhook-triggered work. No overlapping GitHub status writes.
-            let github = clients.get(target.installationId);
-            if (!github) {
-                github = new GitHub(await app.auth(target.installationId), appId);
-                clients.set(target.installationId, github);
-            }
+            // Targets may reconcile concurrently; the scheduler reserves each
+            // key until all of its GitHub reads and writes have finished.
+            const github = await githubFor(target.installationId);
             const settleAt = await engine.reconcile(key, github);
             if (!stopping) {
                 if (settleAt !== undefined) {
@@ -134,7 +160,7 @@ export function register(
                     key,
                     installationId: target.installationId,
                     queueWaitMs,
-                    reason: entry.webhook ? 'webhook' : 'background',
+                    reason: queueReason(entry),
                     settleAt,
                     durationMs: Date.now() - attemptAt,
                 },
@@ -144,7 +170,7 @@ export function register(
             const retryAt = retry.failure(key, error, target.installationId);
             const currentTarget = store.get(key);
             if (currentTarget) {
-                pending.enqueue(key, false, currentTarget.installationId);
+                pending.enqueue(key, false, currentTarget.installationId, entry.deadlineAt);
             }
             reconcileStatus.failed += 1;
             reconcileStatus.lastFailureAt = Date.now();
@@ -154,7 +180,7 @@ export function register(
                     key,
                     installationId: target.installationId,
                     queueWaitMs,
-                    reason: entry.webhook ? 'webhook' : 'background',
+                    reason: queueReason(entry),
                     retryAt,
                     installationCooldownUntil: retry.cooldownFor(target.installationId),
                     quotaRemaining: quotaRemaining(error),
@@ -167,56 +193,47 @@ export function register(
         }
     }
 
-    async function work(): Promise<void> {
-        for (;;) {
-            if (stopping) {
-                return;
-            }
-            const entry = pending.takeDue(dueAt);
-            if (entry === null) {
-                return;
-            }
-            // eslint-disable-next-line no-await-in-loop
-            await reconcileEntry(entry);
-        }
-    }
-
     function startWork(): void {
-        if (stopping || !ready || running) {
-            return;
-        }
-        const nextDueAt = pending.nextDueAt(dueAt);
-        if (nextDueAt === null) {
-            if (retryTimer) {
-                timers.clearTimeout(retryTimer);
-                retryTimer = undefined;
-            }
-            return;
-        }
-        if (nextDueAt > Date.now()) {
-            if (retryTimer) {
-                timers.clearTimeout(retryTimer);
-            }
-            retryTimer = timers.setTimeout(
-                () => {
-                    retryTimer = undefined;
-                    startWork();
-                },
-                Math.min(2_147_483_647, nextDueAt - Date.now()),
-            );
-            retryTimer.unref();
+        if (stopping || !ready) {
             return;
         }
         if (retryTimer) {
             timers.clearTimeout(retryTimer);
             retryTimer = undefined;
         }
-        running = Promise.resolve()
-            .then(work)
-            .finally(() => {
-                running = undefined;
+        const available = (key: string): boolean => !running.has(key);
+        while (running.size < concurrency) {
+            const entry = pending.takeDue(dueAt, available);
+            if (entry === null) {
+                break;
+            }
+            // Reserve the key before yielding, so duplicate events can queue a
+            // follow-up but cannot overlap this target's reconciliation.
+            const task = Promise.resolve()
+                .then(() => reconcileEntry(entry))
+                .finally(() => {
+                    running.delete(entry.key);
+                    startWork();
+                });
+            running.set(entry.key, task);
+        }
+        if (running.size >= concurrency) {
+            return;
+        }
+        // Exclude active keys from wake-ups as well as dispatch; otherwise an
+        // in-flight duplicate could spin a zero-delay retry timer.
+        const nextDueAt = pending.nextDueAt(dueAt, available);
+        if (nextDueAt === null) {
+            return;
+        }
+        retryTimer = timers.setTimeout(
+            () => {
+                retryTimer = undefined;
                 startWork();
-            });
+            },
+            Math.min(2_147_483_647, Math.max(0, nextDueAt - Date.now())),
+        );
+        retryTimer.unref();
     }
 
     function enqueue(key: string, invalidate: boolean): void {
@@ -408,7 +425,8 @@ export function register(
                 discovery: discovery.status(),
                 queue: {
                     ...pending.stats(dueAt),
-                    running: running !== undefined,
+                    running: running.size > 0,
+                    active: running.size,
                 },
                 reconcile: { ...reconcileStatus },
                 backoffUntil: retry.backoffUntil,
@@ -419,12 +437,12 @@ export function register(
             for (;;) {
                 // eslint-disable-next-line no-await-in-loop
                 await discovery.drain();
-                const current = running;
-                if (!current) {
+                const current = [...running.values()];
+                if (current.length === 0) {
                     return;
                 }
                 // eslint-disable-next-line no-await-in-loop
-                await current;
+                await Promise.all(current);
             }
         },
         async stop(): Promise<void> {
@@ -443,7 +461,7 @@ export function register(
             }
             await discovery.stop();
             await initial;
-            await running;
+            await Promise.all(running.values());
             store.close();
         },
     };

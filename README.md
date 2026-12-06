@@ -191,9 +191,9 @@ When a PR closes or merges, Sahaayaka cancels its unfinished aggregate checks
 on the last tracked head commit and preserves completed results. It retries
 interrupted cancellations for closed PRs still in its tracking database.
 
-One serialized worker handles webhook and polling updates, and generation checks
-discard evaluations invalidated while awaiting GitHub. The PR revision is checked
-again before publishing a result.
+A bounded worker pool handles different PRs concurrently, with at most one
+reconciliation per PR at a time. Generation checks discard evaluations invalidated
+while awaiting GitHub. The PR revision is checked again before publishing a result.
 
 Tracking data survives restarts in SQLite. A separate SQLite exclusive lock
 prevents two processes using the same database from publishing concurrently and
@@ -210,14 +210,20 @@ Webhook delivery IDs are deduplicated for seven days, in the same SQLite
 transaction as their tracking updates.
 
 `DATABASE_PATH` defaults to `./data/sahaayaka.sqlite`.
-`RECONCILE_INTERVAL_MS` defaults to 30000 (minimum 1000). Webhook work takes
-priority over polling, with a background turn after eight webhook turns to
-prevent starvation. Work is deduplicated per PR. Failed requests use bounded
-exponential backoff; GitHub rate-limit responses honor `Retry-After` and primary
-quota reset times through a shared cooldown for discovery and reconciliation.
-Probot passes rate-limit errors to the scheduler so the worker can release
-the request while waiting. Increase `RECONCILE_INTERVAL_MS` to reduce fallback
-polling. Webhook-triggered evaluations still queue immediately.
+`RECONCILE_INTERVAL_MS` defaults to 30000 (minimum 1000).
+`RECONCILE_CONCURRENCY` defaults to 4 (range 1–16); set it to 1 for serial
+operation. Due settling and CI-timeout rechecks take priority over webhook work
+and routine polling, ordered by their original deadline. A waiting webhook gets
+a turn after four consecutive deadline rechecks, and routine polling gets a turn
+after eight urgent (deadline or webhook) turns to prevent starvation. Work is
+deduplicated per PR, including events received while that PR is reconciling.
+Failed requests use bounded exponential backoff; GitHub rate-limit responses
+honor `Retry-After` and primary quota reset times through shared cooldowns for
+discovery and reconciliation. Installation cooldowns block new dispatches only
+for that installation; requests already in flight can still finish. Probot passes
+rate-limit errors to the scheduler so workers can release their slots while
+waiting. Increase `RECONCILE_INTERVAL_MS` to reduce fallback polling.
+Webhook-triggered evaluations still queue immediately.
 Rate limiting delays evaluation without publishing a false CI failure or
 withdrawing an approval solely because GitHub is temporarily unavailable.
 Logs identify the affected PR target.

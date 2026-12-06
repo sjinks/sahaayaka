@@ -1,6 +1,7 @@
 export interface Settings {
     appId: number;
     interval: number;
+    concurrency: number;
     port: number;
     host: string;
     shutdownTimeoutMs: number;
@@ -28,6 +29,7 @@ export function readSettings(env: NodeJS.ProcessEnv = process.env): Settings {
     return {
         appId: integer(env, 'APP_ID', 0, 1, Number.MAX_SAFE_INTEGER),
         interval: integer(env, 'RECONCILE_INTERVAL_MS', 30000, 1000, 3600000),
+        concurrency: integer(env, 'RECONCILE_CONCURRENCY', 4, 1, 16),
         port: integer(env, 'PORT', 4500, 1, 65535),
         host: env.HOST ?? '127.0.0.1',
         shutdownTimeoutMs: integer(env, 'SHUTDOWN_TIMEOUT_MS', 30000, 1000, 600000),

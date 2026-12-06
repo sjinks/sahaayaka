@@ -6,6 +6,7 @@ void test('settings apply bounded defaults and normalize the repository allowlis
     const defaults = readSettings({ APP_ID: '42' });
     assert.equal(defaults.appId, 42);
     assert.equal(defaults.interval, 30_000);
+    assert.equal(defaults.concurrency, 4);
     assert.equal(defaults.port, 4500);
     assert.equal(defaults.host, '127.0.0.1');
     assert.equal(defaults.shutdownTimeoutMs, 30_000);
@@ -16,6 +17,7 @@ void test('settings apply bounded defaults and normalize the repository allowlis
     const configured = readSettings({
         APP_ID: '7',
         RECONCILE_INTERVAL_MS: '1000',
+        RECONCILE_CONCURRENCY: '16',
         PORT: '65535',
         HOST: '0.0.0.0',
         SHUTDOWN_TIMEOUT_MS: '600000',
@@ -25,6 +27,7 @@ void test('settings apply bounded defaults and normalize the repository allowlis
     });
     assert.equal(configured.retentionMs, 3650 * 86_400_000);
     assert.equal(configured.interval, 1000);
+    assert.equal(configured.concurrency, 16);
     assert.equal(configured.port, 65535);
     assert.equal(configured.host, '0.0.0.0');
     assert.equal(configured.shutdownTimeoutMs, 600_000);
@@ -36,6 +39,7 @@ void test('each numeric setting rejects out-of-range and non-integer values', ()
     const limits = [
         ['APP_ID', 1, Number.MAX_SAFE_INTEGER],
         ['RECONCILE_INTERVAL_MS', 1000, 3_600_000],
+        ['RECONCILE_CONCURRENCY', 1, 16],
         ['PORT', 1, 65_535],
         ['SHUTDOWN_TIMEOUT_MS', 1000, 600_000],
         ['CLOSED_TARGET_RETENTION_DAYS', 1, 3650],

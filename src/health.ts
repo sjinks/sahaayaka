@@ -16,9 +16,11 @@ function metrics(
     const values: Record<string, number> = {
         process_start_time_seconds: seconds(status.startedAt),
         queue_webhook: status.queue.webhook,
+        queue_deadline: status.queue.deadline,
         queue_background: status.queue.background,
         queue_deferred: status.queue.deferred,
         worker_running: Number(status.queue.running),
+        worker_active: status.queue.active,
         queue_oldest_age_seconds:
             status.queue.oldestEnqueuedAt === null ? 0 : Math.max(0, now - status.queue.oldestEnqueuedAt) / 1000,
         reconcile_success_total: status.reconcile.succeeded,

@@ -90,7 +90,15 @@ void test('health stays live while readiness and metrics reflect startup, stalen
         stopping: false,
         initialDiscoveryComplete: true,
         discovery: { running: false, lastAttemptAt: 100_000, lastSuccessAt: 100_000, failures: 2, retryAt: null },
-        queue: { webhook: 2, background: 3, deferred: 1, running: true, oldestEnqueuedAt: 99_000 },
+        queue: {
+            webhook: 2,
+            deadline: 4,
+            background: 3,
+            deferred: 1,
+            running: true,
+            active: 2,
+            oldestEnqueuedAt: 99_000,
+        },
         reconcile: { succeeded: 7, failed: 1, lastSuccessAt: 98_000, lastFailureAt: 97_000, lastDurationMs: 250 },
         backoffUntil: null,
     };
@@ -103,6 +111,8 @@ void test('health stays live while readiness and metrics reflect startup, stalen
     assert.equal(await head.text(), '');
     const metrics = await (await fetch(`${url}/metrics`)).text();
     assert.match(metrics, /sahaayaka_queue_webhook 2\n/u);
+    assert.match(metrics, /sahaayaka_queue_deadline 4\n/u);
+    assert.match(metrics, /sahaayaka_worker_active 2\n/u);
     assert.match(metrics, /sahaayaka_targets_active 1\n/u);
     assert.match(metrics, /sahaayaka_targets_closed 1\n/u);
     assert.match(metrics, /sahaayaka_deliveries_retained 1\n/u);
