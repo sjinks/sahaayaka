@@ -385,6 +385,63 @@ for (const missing of [false, true]) {
     }
 }
 
+for (const work of ['running', 'missing', 'unchanged'] as const) {
+    void test(`legacy success handles ${work} CI after restart without inheriting an expired timeout`, async (t) => {
+        const { store, path, close } = fixture(t);
+        let now = 0;
+        const fake = fakeGateway();
+        fake.setPolicy({ timeoutSeconds: 60 });
+        const engine = new Engine(store, () => now);
+        await engine.reconcile('1:2', fake.gateway);
+        now = 10_000;
+        await engine.reconcile('1:2', fake.gateway);
+        const legacy = store.get('1:2');
+        assert.ok(legacy);
+        assert.equal((JSON.parse(legacy.signature ?? 'null') as Outcome).state, 'success');
+        delete legacy.ciWaiting;
+        delete legacy.ciDeadline;
+        delete legacy.pendingChecks;
+        store.put(legacy);
+        close();
+        const reopened = new Store(path);
+        t.after(() => reopened.close());
+
+        now = 100_000;
+        if (work === 'running') {
+            fake.setSnapshot({
+                checks: [
+                    { key: 'head:build', name: 'build', appId: 1, status: 'in_progress', conclusion: null, url: '' },
+                ],
+                files: ['src/index.ts'],
+            });
+        } else if (work === 'missing') {
+            fake.setPolicy({ timeoutSeconds: 60, requiredChecks: [{ name: 'security' }] });
+        }
+        const restarted = new Engine(reopened, () => now);
+        const pending = work !== 'unchanged';
+        assert.equal(await restarted.reconcile('1:2', fake.gateway), pending ? 160_000 : undefined);
+        assert.equal(reopened.get('1:2')?.startedAt, pending ? 100_000 : 0);
+        assert.equal(
+            (JSON.parse(reopened.get('1:2')?.signature ?? 'null') as Outcome).state,
+            pending ? 'pending' : 'success',
+        );
+        if (work === 'missing') {
+            assert.equal(reopened.get('1:2')?.snapshotHash, legacy.snapshotHash);
+        }
+
+        now = 159_999;
+        assert.equal(await restarted.reconcile('1:2', fake.gateway), pending ? 160_000 : undefined);
+        assert.equal(reopened.get('1:2')?.startedAt, pending ? 100_000 : 0);
+        now = 160_000;
+        assert.equal(await restarted.reconcile('1:2', fake.gateway), undefined);
+        assert.equal(
+            (JSON.parse(reopened.get('1:2')?.signature ?? 'null') as Outcome).state,
+            pending ? 'failure' : 'success',
+        );
+        assert.equal(reopened.get('1:2')?.startedAt, pending ? 100_000 : 0);
+    });
+}
+
 void test('policy-induced pending CI restarts timeout without changing the checks snapshot', async (t) => {
     const { store } = fixture(t);
     let now = 0;

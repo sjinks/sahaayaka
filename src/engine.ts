@@ -87,12 +87,14 @@ export class Engine {
             const previousPending = target.pendingChecks;
             const newlyPending = pendingChecks.some((check) => !previousPending?.includes(check));
             const terminal = target.signature !== null && !target.signature.includes('"state":"pending"');
-            // Legacy rows have no pending identities; establish a baseline rather
-            // than restarting an already timed-out run merely because we upgraded.
+            const legacySuccess =
+                target.ciWaiting === undefined && target.signature?.includes('"state":"success"') === true;
+            // Successful legacy gates were not waiting. Other legacy rows establish
+            // a baseline without restarting work that may already have timed out.
             if (
                 waiting &&
                 terminal &&
-                (target.ciWaiting === false || (previousPending !== undefined && newlyPending))
+                (target.ciWaiting === false || legacySuccess || (previousPending !== undefined && newlyPending))
             ) {
                 target.startedAt = this.now();
             }
