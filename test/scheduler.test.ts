@@ -228,6 +228,146 @@ void test('deferred installations retry at the earliest deadline without blockin
     assert.equal(attempts.length, completed);
 });
 
+void test(
+    'an in-flight failure retains a newer queued installation identity and cooldown',
+    { timeout: 5_000 },
+    async (t) => {
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 0 });
+        const directory = mkdtempSync(join(tmpdir(), 'sahaayaka-retry-identity-'));
+        const store = new Store(join(directory, 'state.sqlite'));
+        const initial: Target = {
+            key: '1:2',
+            owner: 'owner',
+            repo: 'repo',
+            repositoryId: 1,
+            installationId: 3,
+            pullNumber: 2,
+            headSha: 'head',
+            baseSha: 'base',
+            mergeSha: null,
+            draft: false,
+            startedAt: 0,
+            activityAt: 0,
+            generation: 0,
+            checkId: null,
+            reviewId: null,
+            signature: null,
+            snapshotHash: null,
+            closed: false,
+        };
+        store.put(initial);
+        const handlers = new Map<string, (context: unknown) => void>();
+        const attempts: number[] = [];
+        const failures: { installationId: number }[] = [];
+        let installations = [{ id: 3 }, { id: 4 }];
+        let discoveryLimited = true;
+        let rejectOld!: (error: Error) => void;
+        const oldRequest = new Promise<never>((_resolve, reject) => {
+            rejectOld = reject;
+        });
+        let signalStarted!: () => void;
+        const started = new Promise<void>((resolve) => {
+            signalStarted = resolve;
+        });
+        const limited = (seconds: number): Error =>
+            Object.assign(new Error('rate limited'), {
+                status: 429,
+                response: { headers: { 'retry-after': String(seconds) } },
+            });
+        // Only the GitHub boundary is faked; discovery, retry scheduling, queue and SQLite are real.
+        const app = {
+            on: (events: string | string[], callback: (context: unknown) => void) => {
+                for (const event of Array.isArray(events) ? events : [events]) {
+                    handlers.set(event, callback);
+                }
+            },
+            auth: (id?: number) =>
+                Promise.resolve({
+                    rest: {
+                        apps: {
+                            listInstallations: () => Promise.resolve({ data: installations }),
+                            listReposAccessibleToInstallation: () => {
+                                if (id === 4 && discoveryLimited) {
+                                    return Promise.reject(limited(30));
+                                }
+                                return Promise.resolve({
+                                    data: {
+                                        total_count: 1,
+                                        repositories: [{ id: 1, name: 'repo', owner: { login: 'owner' } }],
+                                    },
+                                });
+                            },
+                        },
+                        repos: { getBranch: () => Promise.resolve({ data: { commit: { sha: 'base' } } }) },
+                        pulls: {
+                            list: () =>
+                                Promise.resolve({
+                                    data: [
+                                        {
+                                            number: 2,
+                                            head: { sha: 'head' },
+                                            base: { sha: 'base', ref: 'main' },
+                                            merge_commit_sha: null,
+                                            draft: false,
+                                        },
+                                    ],
+                                }),
+                            get: () => {
+                                attempts.push(id ?? 0);
+                                if (id === 3) {
+                                    signalStarted();
+                                    return oldRequest;
+                                }
+                                return Promise.reject(limited(60));
+                            },
+                        },
+                    },
+                    paginate: async (method: () => Promise<{ data: unknown }>) => (await method()).data,
+                }),
+            log: {
+                debug: () => undefined,
+                error: (data: { installationId: number }, message: string) => {
+                    if (message === 'CI reconciliation failed') {
+                        failures.push(data);
+                    }
+                },
+            },
+        } as unknown as Probot;
+        const runtime = register(app, store, 42);
+        t.after(async () => {
+            rejectOld(limited(10));
+            await runtime.stop();
+            rmSync(directory, { recursive: true, force: true });
+        });
+        await started;
+        store.put({ ...initial, installationId: 4, generation: 1 });
+        installations = [{ id: 4 }];
+        const status = handlers.get('status');
+        assert.ok(status);
+        status({
+            id: 'new-installation-delivery',
+            repo: () => ({ owner: 'owner', repo: 'repo' }),
+            payload: { installation: { id: 4 }, repository: { id: 1 }, sha: 'head' },
+        });
+        rejectOld(limited(10));
+        await runtime.drain();
+        assert.deepEqual(attempts, [3]);
+        assert.equal(failures[0]?.installationId, 3, 'attribute the failed request to its original installation');
+        assert.equal(runtime.status().queue.deferred, 1);
+        t.mock.timers.tick(10_000);
+        await runtime.drain();
+        assert.deepEqual(attempts, [3], 'the old installation deadline must not release the new installation');
+        t.mock.timers.tick(19_999);
+        await runtime.drain();
+        assert.deepEqual(attempts, [3]);
+        discoveryLimited = false;
+        t.mock.timers.tick(1);
+        await runtime.drain();
+        assert.deepEqual(attempts, [3, 4]);
+        assert.equal(store.get('1:2')?.installationId, 4);
+    },
+);
+
 void test('a rate-limited reconciliation preserves the original error and makes no failure writes', async (t) => {
     const directory = mkdtempSync(join(tmpdir(), 'sahaayaka-rate-limit-'));
     const store = new Store(join(directory, 'state.sqlite'));

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Gateway, Pull } from './github.js';
 import { Store } from './store.js';
-import { type Policy, evaluate, hasPendingCI } from './policy.js';
+import { type Policy, evaluate, pendingCIIdentities } from './policy.js';
 import { isRateLimitError } from './retry.js';
 import type { Outcome, Target } from './types.js';
 
@@ -82,10 +82,8 @@ export class Engine {
             const hash = createHash('sha256')
                 .update(JSON.stringify(snapshot.checks.toSorted((a, b) => a.key.localeCompare(b.key))))
                 .digest('hex');
-            const waiting = hasPendingCI(snapshot, policy);
-            const pendingChecks = snapshot.checks
-                .filter((check) => check.status !== 'completed')
-                .map((check) => JSON.stringify([check.key, check.attempt ?? null]));
+            const pendingChecks = pendingCIIdentities(snapshot, policy);
+            const waiting = pendingChecks.length > 0;
             const previousPending = target.pendingChecks;
             const newlyPending = pendingChecks.some((check) => !previousPending?.includes(check));
             const terminal = target.signature !== null && !target.signature.includes('"state":"pending"');
@@ -94,7 +92,7 @@ export class Engine {
             if (
                 waiting &&
                 terminal &&
-                (target.ciWaiting !== true || (target.pendingChecks !== undefined && newlyPending))
+                (target.ciWaiting === false || (previousPending !== undefined && newlyPending))
             ) {
                 target.startedAt = this.now();
             }
