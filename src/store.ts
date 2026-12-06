@@ -23,6 +23,8 @@ const targetSchema = z.object({
     signature: z.string().nullable(),
     signatureCheckId: z.number().nullable().optional(),
     snapshotHash: z.string().nullable(),
+    ciWaiting: z.boolean().optional(),
+    ciDeadline: z.number().optional(),
     closed: z.boolean(),
     closedChecksFinalized: z.boolean().optional(),
 });

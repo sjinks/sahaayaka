@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Gateway, Pull } from './github.js';
 import { Store } from './store.js';
-import { type Policy, evaluate } from './policy.js';
+import { type Policy, evaluate, hasPendingCI } from './policy.js';
 import { isRateLimitError } from './retry.js';
 import type { Outcome, Target } from './types.js';
 
@@ -70,19 +70,30 @@ export class Engine {
                 return;
             }
             target = preparedTarget;
-            const policy = await github.policy(target);
             const snapshot = await github.snapshot(target, pull);
+            if (!this.current(target)) {
+                return;
+            }
+            // Owner defaults are mutable even when the PR revision is unchanged.
+            const policy = await github.policy(target);
             if (!this.current(target)) {
                 return;
             }
             const hash = createHash('sha256')
                 .update(JSON.stringify(snapshot.checks.toSorted((a, b) => a.key.localeCompare(b.key))))
                 .digest('hex');
+            const waiting = hasPendingCI(snapshot, policy);
             if (hash !== target.snapshotHash) {
+                const terminal = target.signature !== null && !target.signature.includes('"state":"pending"');
+                if (waiting && target.ciWaiting !== true && terminal) {
+                    target.startedAt = this.now();
+                }
                 target.snapshotHash = hash;
                 target.activityAt = this.now();
-                this.store.put(target);
             }
+            target.ciWaiting = waiting;
+            target.ciDeadline = waiting ? target.startedAt + policy.timeoutSeconds * 1000 : undefined;
+            this.store.put(target);
             const outcome = evaluate(snapshot, policy, target.startedAt, target.activityAt, this.now());
             // Re-read the PR before publishing; delayed events must not move an
             // evaluation of an older revision onto the current revision.
@@ -111,6 +122,10 @@ export class Engine {
             ) {
                 // eslint-disable-next-line consistent-return
                 return target.activityAt + policy.settleSeconds * 1000;
+            }
+            if (this.current(target) && waiting && target.ciDeadline !== undefined && target.ciDeadline > this.now()) {
+                // eslint-disable-next-line consistent-return
+                return target.ciDeadline;
             }
             // eslint-disable-next-line consistent-return
             return undefined;
@@ -172,6 +187,8 @@ export class Engine {
                 reviewId: null,
                 signature: null,
                 snapshotHash: null,
+                ciWaiting: undefined,
+                ciDeadline: undefined,
             };
             this.store.put(target);
         }
@@ -217,6 +234,14 @@ export class Engine {
             target.reviewId = null;
             this.store.put(target);
         }
+        // A pending replacement may have been created before a crashed publish
+        // persisted its ID. Recover it before comparing the durable signature.
+        const recoveredCheckId = await github.create(target);
+        if (!this.current(target)) {
+            return;
+        }
+        target.checkId = recoveredCheckId;
+        this.store.put(target);
         const signature = JSON.stringify(outcome);
         if (signature !== target.signature || target.signatureCheckId !== target.checkId) {
             const checkId = await github.publish(target, outcome.state, outcome.summary);

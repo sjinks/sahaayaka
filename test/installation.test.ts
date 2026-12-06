@@ -6,6 +6,7 @@ import { type TestContext, test } from 'node:test';
 import type { Probot } from 'probot';
 import { register } from '../src/app.js';
 import { Discovery } from '../src/discovery.js';
+import { RetryPolicy } from '../src/retry.js';
 import { Store } from '../src/store.js';
 import type { Target } from '../src/types.js';
 
@@ -35,6 +36,115 @@ function advanceDiscoveryRetry(t: TestContext, discovery: Discovery): void {
     const retryAt = discovery.status().retryAt;
     assert.ok(retryAt !== null);
     t.mock.timers.tick(Math.max(0, retryAt - Date.now()));
+}
+
+for (const revision of ['head', 'base', 'draft', 'ready', 'unchanged'] as const) {
+    void test(`discovery persists ${revision} revisions without retaining stale reconciliation state`, async (t) => {
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 10_000 });
+        const directory = mkdtempSync(join(tmpdir(), 'sahaayaka-installation-'));
+        const store = new Store(join(directory, 'state.sqlite'));
+        t.after(() => {
+            store.close();
+            rmSync(directory, { recursive: true, force: true });
+        });
+        const previous: Target = {
+            key: '1:10',
+            owner: 'owner',
+            repo: 'allowed',
+            repositoryId: 1,
+            installationId: 3,
+            pullNumber: 10,
+            headSha: 'old-head',
+            baseSha: 'old-base',
+            mergeSha: null,
+            draft: revision === 'ready',
+            startedAt: 1_000,
+            activityAt: 2_000,
+            generation: 7,
+            checkId: 123,
+            reviewId: 456,
+            signature: 'published-success',
+            signatureCheckId: 123,
+            snapshotHash: 'old-snapshot',
+            ciWaiting: true,
+            ciDeadline: 61_000,
+            closed: false,
+        };
+        store.put(previous);
+        const discoveredPull = {
+            number: 10,
+            head: { sha: revision === 'head' ? 'new-head' : 'old-head' },
+            base: { sha: revision === 'base' ? 'new-base' : 'old-base' },
+            merge_commit_sha: 'discovered-merge',
+            draft: revision === 'draft',
+        };
+        // Only GitHub's network boundary is faked; discovery and SQLite remain real.
+        const octokit = {
+            rest: {
+                apps: {
+                    listInstallations: () => Promise.resolve({ data: [{ id: 3 }] }),
+                    listReposAccessibleToInstallation: () =>
+                        Promise.resolve({ data: { total_count: 1, repositories: [repository(1, 'allowed')] } }),
+                },
+                pulls: {
+                    list: () => Promise.resolve({ data: [discoveredPull] }),
+                },
+            },
+            paginate: async (method: () => Promise<{ data: unknown[] }>) => (await method()).data,
+        };
+        const app = {
+            auth: () => Promise.resolve(octokit),
+            log: { error: t.mock.fn() },
+        } as unknown as Probot;
+        const queued: string[] = [];
+        const discovery = new Discovery(
+            app,
+            store,
+            () => true,
+            (key) => queued.push(key),
+        );
+        t.after(() => discovery.stop());
+        await discovery.drain();
+
+        if (revision === 'unchanged') {
+            assert.deepEqual(store.get('1:10'), previous);
+            assert.deepEqual(queued, []);
+        } else if (revision === 'draft' || revision === 'ready') {
+            assert.deepEqual(store.get('1:10'), {
+                ...previous,
+                draft: revision === 'draft',
+            });
+            assert.deepEqual(queued, ['1:10']);
+
+            discovery.request();
+            await discovery.drain();
+            assert.equal(store.get('1:10')?.draft, revision === 'draft');
+            assert.deepEqual(queued, ['1:10']);
+        } else {
+            const expected = {
+                ...previous,
+                headSha: revision === 'head' ? 'new-head' : 'old-head',
+                baseSha: revision === 'base' ? 'new-base' : 'old-base',
+                mergeSha: 'discovered-merge',
+                startedAt: 10_000,
+                activityAt: 10_000,
+                generation: 8,
+                checkId: null,
+                signature: null,
+                signatureCheckId: null,
+                snapshotHash: null,
+            };
+            delete expected.ciWaiting;
+            delete expected.ciDeadline;
+            assert.deepEqual(store.get('1:10'), expected);
+            assert.deepEqual(queued, ['1:10']);
+
+            discovery.request();
+            await discovery.drain();
+            assert.equal(store.get('1:10')?.generation, 8);
+            assert.deepEqual(queued, ['1:10']);
+        }
+    });
 }
 
 void test('discovery backfills open PRs, deduplicates scans, and honors the allowlist', async (t) => {
@@ -104,11 +214,19 @@ void test('discovery backfills open PRs, deduplicates scans, and honors the allo
         log: { error: () => undefined },
     } as unknown as Probot;
     const queued: string[] = [];
+    const retry = new RetryPolicy(() => Date.now());
+    const advanceInstallationRetry = (): void => {
+        const retryAt = retry.retryAt('discovery:3');
+        assert.ok(retryAt !== null);
+        t.mock.timers.tick(Math.max(0, retryAt - Date.now()));
+    };
     const discovery = new Discovery(
         app,
         store,
         (owner, repo) => `${owner}/${repo}` === 'owner/allowed',
         (key) => queued.push(key),
+        undefined,
+        retry,
     );
     t.after(() => discovery.stop());
     await discovery.drain();
@@ -159,7 +277,7 @@ void test('discovery backfills open PRs, deduplicates scans, and honors the allo
     failPulls = false;
     pulls.set(1, [pull(10), pull(11)]);
     countOverride = 3;
-    advanceDiscoveryRetry(t, discovery);
+    advanceInstallationRetry();
     discovery.request();
     await discovery.drain();
     assert.equal(store.get('1:10')?.closed, false);
@@ -167,7 +285,7 @@ void test('discovery backfills open PRs, deduplicates scans, and honors the allo
 
     fail = true;
     repositories.splice(0, repositories.length);
-    advanceDiscoveryRetry(t, discovery);
+    advanceInstallationRetry();
     discovery.request();
     await discovery.drain();
     assert.equal(store.get('1:10')?.closed, false);
@@ -175,7 +293,7 @@ void test('discovery backfills open PRs, deduplicates scans, and honors the allo
 
     fail = false;
     tokenStatus = 403;
-    advanceDiscoveryRetry(t, discovery);
+    advanceInstallationRetry();
     discovery.request();
     await discovery.drain();
     assert.equal(store.get('1:10')?.closed, true);
@@ -319,7 +437,7 @@ void test('discovery preserves a cleared merge SHA when GitHub still lists the s
     assert.equal(discovered.mergeSha, 'stale-merge');
 
     // Reconciliation has verified that the merge commit uses the old base.
-    store.put({ ...discovered, baseSha: 'current-base', mergeSha: null });
+    store.put({ ...discovered, mergeSha: null });
     discovery.request();
     await discovery.drain();
     assert.equal(store.get('1:10')?.mergeSha, null);
@@ -611,6 +729,7 @@ void test('an omitted active installation requires a detail response before reti
 
 void test('an omitted active PR requires a detail response before retirement', async (t) => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 0 });
+    const retry = new RetryPolicy(() => Date.now());
     const directory = mkdtempSync(join(tmpdir(), 'sahaayaka-omitted-pull-'));
     const store = new Store(join(directory, 'state.sqlite'));
     t.after(() => {
@@ -653,6 +772,8 @@ void test('an omitted active PR requires a detail response before retirement', a
         store,
         () => true,
         () => undefined,
+        undefined,
+        retry,
     );
     t.after(() => discovery.stop());
     await discovery.drain();
@@ -665,8 +786,10 @@ void test('an omitted active PR requires a detail response before retirement', a
     discovery.request();
     await discovery.drain();
     assert.equal(store.get('1:10')?.closed, false);
+    const retryAt = retry.retryAt('discovery:3');
+    assert.notEqual(retryAt, null);
     detailStatus = 'closed';
-    advanceDiscoveryRetry(t, discovery);
+    t.mock.timers.tick((retryAt ?? Date.now()) - Date.now());
     discovery.request();
     await discovery.drain();
     assert.equal(store.get('1:10')?.closed, true);

@@ -46,6 +46,22 @@ function describe(check: Check): string {
     return `${check.name}: ${check.status === 'completed' ? (check.conclusion ?? 'unknown') : check.status}`;
 }
 
+export function hasPendingCI(snapshot: Snapshot, policy: Policy): boolean {
+    const applicable = policy.requiredChecks.filter((requirement) => applies(requirement, snapshot.files));
+    return (
+        snapshot.checks.some((check) => check.status !== 'completed') ||
+        applicable.some(
+            (requirement) =>
+                !snapshot.checks.some(
+                    (check) =>
+                        check.name === requirement.name &&
+                        (requirement.appId === undefined || check.appId === requirement.appId),
+                ),
+        ) ||
+        (!snapshot.checks.length && !applicable.length && !policy.allowEmpty)
+    );
+}
+
 export function evaluate(
     snapshot: Snapshot,
     policy: Policy,

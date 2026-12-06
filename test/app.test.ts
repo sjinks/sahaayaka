@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { type TestContext, test } from 'node:test';
 import { Probot, ProbotOctokit } from 'probot';
 import { register } from '../src/app.js';
 import { Store } from '../src/store.js';
@@ -23,7 +23,7 @@ interface RemoteCheck {
     conclusion: string | null;
 }
 
-void test('webhooks and polling keep the aggregate check current across reopen', async (t) => {
+async function exerciseApp(t: TestContext, scenario: 'lifecycle' | 'timeout' | 'closed-startup'): Promise<void> {
     t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 0 });
     const dir = mkdtempSync(join(tmpdir(), 'sahaayaka-app-test-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -194,6 +194,38 @@ void test('webhooks and polling keep the aggregate check current across reopen',
             }
         },
     } as Pick<typeof globalThis, 'setTimeout' | 'clearTimeout'>;
+    if (scenario === 'closed-startup') {
+        pullState = 'closed';
+        store.put({
+            key: '1:2',
+            owner: 'owner',
+            repo: 'repo',
+            repositoryId: 1,
+            installationId: 3,
+            pullNumber: 2,
+            headSha: 'head',
+            baseSha: 'base',
+            mergeSha: null,
+            draft: false,
+            startedAt: 0,
+            activityAt: 0,
+            generation: 0,
+            checkId: 10,
+            reviewId: null,
+            signature: null,
+            snapshotHash: null,
+            closed: true,
+        });
+        checkRuns.set(10, {
+            id: 10,
+            name: 'Sahaayaka',
+            app: { id: 42 },
+            external_id: '1:2:head:base',
+            status: 'in_progress',
+            conclusion: null,
+        });
+        nextCheckId = 11;
+    }
     const runtime = register(app, store, 42, 10_000, new Set(['owner/repo']), timers);
     const fireDueTimers = (): void => {
         for (const [handle, timer] of scheduled) {
@@ -244,6 +276,44 @@ void test('webhooks and polling keep the aggregate check current across reopen',
         return run;
     };
 
+    if (scenario === 'closed-startup') {
+        await runtime.drain();
+        assert.equal(store.get('1:2')?.closedChecksFinalized, true);
+        assert.equal(checkRuns.get(10)?.conclusion, 'cancelled');
+        assert.equal(checkRuns.size, 1);
+        assert.deepEqual(unexpected, []);
+        const requests = calls.length;
+        t.mock.timers.setTime(Date.now() + 300_000);
+        fireDueTimers();
+        await runtime.drain();
+        assert.equal(calls.length, requests, 'startup cleanup must not restart closed-PR polling');
+        return;
+    }
+
+    if (scenario === 'timeout') {
+        status = 'pending';
+        await receive('pull_request', 'opened', { pull_request: pullRequest });
+        const deadline = store.get('1:2')?.ciDeadline;
+        assert.equal(deadline, 3_600_000);
+        t.mock.timers.setTime(3_600_000);
+        fireDueTimers();
+        await runtime.drain();
+        assert.equal(newestCheck().conclusion, 'failure');
+        assert.equal(store.get('1:2')?.ciWaiting, true);
+        const requests = calls.length;
+        t.mock.timers.setTime(Date.now() + 119_999);
+        fireDueTimers();
+        await runtime.drain();
+        assert.equal(calls.length, requests);
+        t.mock.timers.setTime(Date.now() + 1);
+        fireDueTimers();
+        await runtime.drain();
+        assert.ok(calls.slice(requests).some((call) => call.path.endsWith('/statuses')));
+        assert.equal(newestCheck().conclusion, 'failure');
+        assert.deepEqual(unexpected, []);
+        return;
+    }
+
     const openedId = await receive('pull_request', 'opened', { pull_request: pullRequest });
     assert.equal(store.get('1:2')?.checkId, 10);
     assert.equal(store.get('1:2')?.closed, false);
@@ -292,6 +362,7 @@ void test('webhooks and polling keep the aggregate check current across reopen',
             '/repos/owner/repo/actions/runs',
             '/repos/owner/repo/branches/main',
             '/repos/owner/repo/branches/main',
+            '/repos/owner/repo/commits/head/check-runs',
             '/repos/owner/repo/commits/head/check-runs',
             '/repos/owner/repo/commits/head/statuses',
             '/repos/owner/repo/contents/.github/sahaayaka.json',
@@ -443,4 +514,16 @@ void test('webhooks and polling keep the aggregate check current across reopen',
     await stopping;
     stopped = true;
     assert.equal(scheduled.size, 0, 'in-flight reconciliation must not schedule timers after shutdown');
+}
+
+void test('app reconciles webhook lifecycle and polling without duplicate publications', async (t) => {
+    await exerciseApp(t, 'lifecycle');
+});
+
+void test('startup finalizes accessible closed PR checks without polling them', async (t) => {
+    await exerciseApp(t, 'closed-startup');
+});
+
+void test('CI timeout failures continue polling pending checks every two minutes', async (t) => {
+    await exerciseApp(t, 'timeout');
 });
