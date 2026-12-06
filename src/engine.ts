@@ -171,6 +171,12 @@ export class Engine {
         if (target.closed || !this.current(target) || target.checkId === null) {
             return;
         }
+        await github.dismiss(target);
+        if (!this.current(target)) {
+            return;
+        }
+        target.reviewId = null;
+        this.store.put(target);
         const checkId = await github.publish(
             target,
             'failure',
@@ -182,10 +188,6 @@ export class Engine {
         target.checkId = checkId;
         target.signature = null;
         this.store.put(target);
-        await github.dismiss(target);
-        if (this.current(target)) {
-            this.store.put({ ...target, reviewId: null });
-        }
     }
 
     private async prepare(target: Target, pull: Pull, github: Gateway): Promise<Target | undefined> {
@@ -211,6 +213,16 @@ export class Engine {
             this.store.put(target);
         }
         target.draft = pull.draft;
+        if (target.signature === null) {
+            // Discovery may already have persisted the new revision. Revoke old
+            // approvals before check creation or publication can fail.
+            await github.dismiss(target);
+            if (!this.current(target)) {
+                return undefined;
+            }
+            target.reviewId = null;
+            this.store.put(target);
+        }
         if (target.checkId === null) {
             const checkId = await github.create(target);
             if (!this.current(target)) {
@@ -225,12 +237,6 @@ export class Engine {
                 return undefined;
             }
             target.checkId = checkId;
-            this.store.put(target);
-            await github.dismiss(target);
-            if (!this.current(target)) {
-                return undefined;
-            }
-            target.reviewId = null;
             target.signature = JSON.stringify({ state: 'pending', summary: 'Reconciling current CI results.' });
             target.signatureCheckId = target.checkId;
             this.store.put(target);
