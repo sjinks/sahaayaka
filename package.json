@@ -18,7 +18,7 @@
     "compile": "bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile=sahaayaka --minify src/main.ts"
   },
   "dependencies": {
-    "minimatch": "^11.0.9",
+    "minimatch": "^11.0.31",
     "probot": "^14.3.7",
     "zod": "^4.6.7"
   },
